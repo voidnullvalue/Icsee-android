@@ -32,6 +32,11 @@ jobs:
       # non-fast-forward by the bump the earlier run already made.
       - name: Sync to current main tip
         run: |
+          # Rebase replays the local commit(s), so an identity is required;
+          # the checkout action does not configure one and the bump step's
+          # git config below runs too late for this rebase.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin main
           git rebase origin/main
 
