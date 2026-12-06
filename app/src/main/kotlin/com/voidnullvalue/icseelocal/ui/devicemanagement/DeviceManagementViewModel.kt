@@ -197,6 +197,12 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      */
     private var inFocus: Boolean = false
 
+    /** Channel override from the swipe pager (0 = the descriptor's own channel). */
+    private var activeChannelIndex: Int = 0
+
+    /** 0-based DVRIP channel the current focus targets. */
+    private val focusedChannel: Int get() = (camera?.channel ?: 0) + activeChannelIndex
+
     private data class ReadySession(
         val transport: DvripTransport,
         val channel: DvripCommandChannel,
@@ -232,9 +238,9 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * (ConfigEditor, ImageSettings, PlaybackBrowser) for the same camera does not
      * re-acquire.
      */
-    fun enterFocus(cameraId: String) {
+    fun enterFocus(cameraId: String, channelIndex: Int = 0) {
         inFocus = true
-        load(cameraId)
+        load(cameraId, channelIndex)
     }
 
     /**
@@ -247,13 +253,16 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         releaseSession()
     }
 
-    fun load(cameraId: String) {
+    fun load(cameraId: String, channelIndex: Int = 0) {
         viewModelScope.launch {
             val found = store.cameras.first().firstOrNull { it.id == cameraId } ?: return@launch
 
             // Release any previously-held camera before acquiring the new one.
             releaseSession()
 
+            // Channel override for multi-channel devices: recording queries are
+            // per channel (see loadAllRecordings and the clip download paths).
+            activeChannelIndex = channelIndex
             camera = found
             val creds = store.credentialsFor(cameraId) ?: CameraCredentials("", "")
             credentials = creds
@@ -695,7 +704,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         val transport = manager.controlTransport ?: return
         val channel = manager.commandChannel ?: return
         val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId ?: return
-        val ch = camera?.channel ?: 0
+        val ch = focusedChannel
         viewModelScope.launch {
             _state.value = _state.value.copy(recordingsQuerying = true, recordings = null, errorMessage = null)
             runCatching {
@@ -1127,7 +1136,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     return@launch
                 }
                 val sid = ready.sessionId
-                val ch = camera?.channel ?: 0
+                val ch = focusedChannel
                 val clips = queryTimeRange(ready.transport, ready.channel, sid, ch, begin, end)
                 if (clips.isEmpty()) {
                     _state.value = _state.value.copy(playBuffering = false, playError = "No recordings in $startTime–$endTime on $date.")
@@ -1184,7 +1193,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     return@launch
                 }
                 val sid = ready.sessionId
-                val ch = camera?.channel ?: 0
+                val ch = focusedChannel
                 val clips = queryTimeRange(ready.transport, ready.channel, sid, ch, begin, end)
                 if (clips.isEmpty()) {
                     _state.value = _state.value.copy(downloadingClip = null, errorMessage = "No recordings in that range.")

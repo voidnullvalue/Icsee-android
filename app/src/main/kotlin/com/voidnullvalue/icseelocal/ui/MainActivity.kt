@@ -106,32 +106,36 @@ class MainActivity : ComponentActivity() {
                 val deviceManagementViewModel: DeviceManagementViewModel = viewModel()
 
                 val screen = nav.current
-                val liveFamilyCameraId = when (val s = screen) {
-                    is Screen.LiveControl -> s.cameraId
-                    is Screen.Diagnostics -> s.cameraId
+                // Family keys include the channel index so opening a different
+                // channel of the same multi-channel device re-acquires with the
+                // right channel (the session registry still reuses the login).
+                data class Family(val cameraId: String, val channelIndex: Int)
+                val liveFamily: Family? = when (val s = screen) {
+                    is Screen.LiveControl -> Family(s.cameraId, s.channelIndex)
+                    is Screen.Diagnostics -> Family(s.cameraId, 0)
                     else -> null
                 }
-                val deviceManagementFamilyCameraId = when (val s = screen) {
+                val deviceManagementFamily: Family? = when (val s = screen) {
                     // Live also holds the device-mgmt session so recordings can
                     // load under the stream without navigating away.
-                    is Screen.LiveControl -> s.cameraId
-                    is Screen.DeviceManagement -> s.cameraId
-                    is Screen.ConfigEditor -> s.cameraId
-                    is Screen.ImageSettings -> s.cameraId
-                    is Screen.PlaybackBrowser -> s.cameraId
+                    is Screen.LiveControl -> Family(s.cameraId, s.channelIndex)
+                    is Screen.DeviceManagement -> Family(s.cameraId, 0)
+                    is Screen.ConfigEditor -> Family(s.cameraId, 0)
+                    is Screen.ImageSettings -> Family(s.cameraId, 0)
+                    is Screen.PlaybackBrowser -> Family(s.cameraId, s.channelIndex)
                     else -> null
                 }
 
-                LaunchedEffect(liveFamilyCameraId) {
-                    if (liveFamilyCameraId != null) {
-                        liveControlViewModel.enterFocus(liveFamilyCameraId)
+                LaunchedEffect(liveFamily) {
+                    if (liveFamily != null) {
+                        liveControlViewModel.enterFocus(liveFamily.cameraId, liveFamily.channelIndex)
                     } else {
                         liveControlViewModel.leaveFocus()
                     }
                 }
-                LaunchedEffect(deviceManagementFamilyCameraId) {
-                    if (deviceManagementFamilyCameraId != null) {
-                        deviceManagementViewModel.enterFocus(deviceManagementFamilyCameraId)
+                LaunchedEffect(deviceManagementFamily) {
+                    if (deviceManagementFamily != null) {
+                        deviceManagementViewModel.enterFocus(deviceManagementFamily.cameraId, deviceManagementFamily.channelIndex)
                     } else {
                         deviceManagementViewModel.leaveFocus()
                     }
@@ -169,7 +173,7 @@ class MainActivity : ComponentActivity() {
                                 ),
                             )
                         },
-                        onOpenFullRecordings = { nav.push(Screen.PlaybackBrowser(current.cameraId)) },
+                        onOpenFullRecordings = { nav.push(Screen.PlaybackBrowser(current.cameraId, current.channelIndex)) },
                         onBack = { nav.pop() },
                         liveControlViewModel = liveControlViewModel,
                         deviceManagementViewModel = deviceManagementViewModel,
@@ -205,7 +209,8 @@ class MainActivity : ComponentActivity() {
                     )
                     is Screen.LivePager -> LivePagerScreen(
                         startCameraId = current.startCameraId,
-                        onOpenLive = { id -> nav.push(Screen.LiveControl(id)) },
+                        onOpenLive = { id, channelIndex -> nav.push(Screen.LiveControl(id, channelIndex)) },
+                        onOpenRecordings = { id, channelIndex -> nav.push(Screen.PlaybackBrowser(id, channelIndex)) },
                         onBack = { nav.pop() },
                     )
                     is Screen.AppSettings -> AppSettingsScreen(

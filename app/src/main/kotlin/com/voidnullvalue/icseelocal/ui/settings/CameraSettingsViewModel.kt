@@ -85,6 +85,7 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                 host = found.host,
                 dvripPort = found.dvripPort.toString(),
                 channel = found.channel.toString(),
+                channelCount = found.channelCount.toString(),
                 streamType = found.streamType,
                 rtspFallbackEnabled = found.rtspFallbackEnabled,
                 rtspPort = found.rtspPort.toString(),
@@ -218,45 +219,34 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
             // fail on some devices/keystore states -- never let that force-close
             // the app; surface it so the user can retry.
             val result = runCatching {
-                val base = CameraDescriptor(
-                    id = s.id,
-                    displayName = s.displayName.ifBlank { s.host },
-                    host = s.host,
-                    dvripPort = s.dvripPort.toIntOrNull() ?: 34567,
-                    channel = s.channel.toIntOrNull() ?: 0,
-                    streamType = s.streamType,
-                    rtspFallbackEnabled = s.rtspFallbackEnabled,
-                    rtspPort = s.rtspPort.toIntOrNull() ?: 554,
-                    mac = s.mac,
-                    serialNumber = s.serialNumber,
-                    pid = s.pid,
-                    firmwareVersion = s.firmwareVersion,
-                    httpPort = s.httpPort,
-                    sslPort = s.sslPort,
-                    udpPort = s.udpPort,
+                // ONE entry per device; multi-channel registrators keep their
+                // channel count on the descriptor and the swipe pager expands
+                // the channels itself.
+                store.save(
+                    CameraDescriptor(
+                        id = s.id,
+                        displayName = s.displayName.ifBlank { s.host },
+                        host = s.host,
+                        dvripPort = s.dvripPort.toIntOrNull() ?: 34567,
+                        channel = s.channel.toIntOrNull() ?: 0,
+                        channelCount = s.channelCount.toIntOrNull()?.coerceIn(1, MAX_CHANNEL_COUNT) ?: 1,
+                        streamType = s.streamType,
+                        rtspFallbackEnabled = s.rtspFallbackEnabled,
+                        rtspPort = s.rtspPort.toIntOrNull() ?: 554,
+                        mac = s.mac,
+                        serialNumber = s.serialNumber,
+                        pid = s.pid,
+                        firmwareVersion = s.firmwareVersion,
+                        httpPort = s.httpPort,
+                        sslPort = s.sslPort,
+                        udpPort = s.udpPort,
+                    ),
+                    credentials = if (s.username.isNotBlank() || s.password.isNotBlank()) {
+                        CameraCredentials(s.username, s.password)
+                    } else {
+                        null
+                    },
                 )
-                val credentials = if (s.username.isNotBlank() || s.password.isNotBlank()) {
-                    CameraCredentials(s.username, s.password)
-                } else {
-                    null
-                }
-                if (s.isExisting) {
-                    store.save(base, credentials)
-                } else {
-                    // Multi-channel registrator: one entry per channel, each a
-                    // first-class "camera" (list, multi-view, recordings).
-                    val count = s.channelCount.toIntOrNull()?.coerceIn(1, MAX_CHANNEL_COUNT) ?: 1
-                    // Drop stale per-channel children from a previous add of the
-                    // same host with a larger channel count.
-                    store.cameras.first()
-                        .filter { it.id.startsWith("${base.id}#ch") }
-                        .filter { stale ->
-                            stale.id.removePrefix("${base.id}#ch").toIntOrNull()
-                                ?.let { it > count } ?: true
-                        }
-                        .forEach { store.delete(it.id) }
-                    expandChannelDescriptors(base, count).forEach { store.save(it, credentials) }
-                }
             }
             _state.value = _state.value.copy(saving = false)
             result.onSuccess { onSaved() }
@@ -383,29 +373,5 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
     companion object {
         /** Defensive upper bound; largest Xiongmai NVR/PVR channel counts seen are 16–32. */
         const val MAX_CHANNEL_COUNT = 64
-    }
-}
-
-/**
- * Pure helper: expands one base descriptor into [count] per-channel
- * descriptors for a multi-channel registrator. The first entry keeps the
- * base identity exactly (id = base id, channel unchanged -- both are the
- * pre-existing single-channel semantics); channels 1..N-1 get suffixed ids
- * ("#ch2", "#ch3", ...) so [com.voidnullvalue.icseelocal.storage.CameraStore]'s
- * by-id dedup never collides. Display names are suffixed "CHn" (1-based,
- * matching the RTSP channel convention of descriptor.channel + 1).
- */
-fun expandChannelDescriptors(base: CameraDescriptor, count: Int): List<CameraDescriptor> {
-    val n = count.coerceAtLeast(1)
-    return (0 until n).map { c ->
-        if (c == 0) {
-            base
-        } else {
-            base.copy(
-                id = "${base.id}#ch${c + 1}",
-                displayName = "${base.displayName} CH${c + 1}",
-                channel = c,
-            )
-        }
     }
 }

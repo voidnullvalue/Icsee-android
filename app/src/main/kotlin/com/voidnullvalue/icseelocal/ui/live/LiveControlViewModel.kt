@@ -98,6 +98,9 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     // The session is held only while inFocus is true AND the app is foregrounded.
     private var inFocus = false
 
+    /** Channel override from the swipe pager (0 = the descriptor's own channel). */
+    private var activeChannelIndex = 0
+
     // The camera we currently hold a registry acquire for (null = not holding).
     // Makes releaseSession idempotent so leaveFocus and onStop can't double-release.
     private var held: CameraDescriptor? = null
@@ -230,7 +233,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
                 port = updated.rtspPort,
                 username = credentials.username,
                 password = credentials.password,
-                channel = updated.channel + 1,
+                channel = updated.channel + activeChannelIndex + 1,
                 mainStream = type == StreamType.MAIN,
                 preferFactoryRtspAccount = updated.rtspFallbackEnabled,
             )
@@ -473,9 +476,9 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
      * re-acquire.
      */
     @UnstableApi
-    fun enterFocus(cameraId: String) {
+    fun enterFocus(cameraId: String, channelIndex: Int = 0) {
         inFocus = true
-        load(cameraId)
+        load(cameraId, channelIndex)
     }
 
     /**
@@ -495,7 +498,10 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     @UnstableApi
-    fun load(cameraId: String) {
+    fun load(cameraId: String, channelIndex: Int = 0) {
+        // Channel override for multi-channel devices: every `found.channel`
+        // below is offset by it (0 for ordinary cameras).
+        activeChannelIndex = channelIndex
         viewModelScope.launch {
             try {
                 val found = store.cameras.first().firstOrNull { it.id == cameraId } ?: return@launch
@@ -524,7 +530,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
                         port = found.rtspPort,
                         username = credentials.username,
                         password = credentials.password,
-                        channel = found.channel + 1,
+                        channel = found.channel + activeChannelIndex + 1,
                         mainStream = found.streamType == StreamType.MAIN,
                         preferFactoryRtspAccount = found.rtspFallbackEnabled,
                     )
@@ -679,8 +685,8 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         // Secondary connections (video/talk) must continue the session's own
         // sequence counter, not restart at 0, for the camera to route media.
         val seq = sessionManager?.sessionSequence ?: return
-        ptzController = PtzController(channel, state.sessionId, viewModelScope, found.channel)
-        videoController = VideoStreamController(found.host, found.dvripPort, state.sessionId, found.channel, sessionSequence = seq).also { controller ->
+        ptzController = PtzController(channel, state.sessionId, viewModelScope, found.channel + activeChannelIndex)
+        videoController = VideoStreamController(found.host, found.dvripPort, state.sessionId, found.channel + activeChannelIndex, sessionSequence = seq).also { controller ->
             viewModelScope.launch { controller.start(viewModelScope) }
             videoStatsJob = viewModelScope.launch { controller.stats.collect { _videoStats.value = it } }
         }
@@ -907,7 +913,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
                     port = found.rtspPort,
                     username = credentials.username,
                     password = credentials.password,
-                    channel = found.channel + 1,
+                    channel = found.channel + activeChannelIndex + 1,
                     mainStream = found.streamType == StreamType.MAIN,
                     preferFactoryRtspAccount = found.rtspFallbackEnabled,
                 )
