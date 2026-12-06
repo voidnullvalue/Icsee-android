@@ -15,4 +15,5 @@ sealed class Screen {
     data object BlePairing : Screen()
     data object CameraGrid : Screen()
     data class LivePager(val startCameraId: String? = null) : Screen()
+    data object AppSettings : Screen()
 }

@@ -9,8 +9,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.util.UnstableApi
+import com.voidnullvalue.icseelocal.storage.AppSettingsStore
+import com.voidnullvalue.icseelocal.ui.appsettings.AppSettingsScreen
 import com.voidnullvalue.icseelocal.ui.blepairing.BlePairingScreen
 import com.voidnullvalue.icseelocal.ui.cameralist.CameraListScreen
 import com.voidnullvalue.icseelocal.ui.devicemanagement.ConfigEditorScreen
@@ -38,6 +42,9 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var pipEligible: Boolean = false
 
+    @Volatile
+    private var pipEnabledBySetting: Boolean = true
+
     fun setPipEligible(eligible: Boolean) {
         pipEligible = eligible
         if (Build.VERSION.SDK_INT >= 26) {
@@ -58,7 +65,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun enterPipIfEligible(): Boolean {
-        if (!pipEligible || Build.VERSION.SDK_INT < 26) return false
+        if (!pipEnabledBySetting || !pipEligible || Build.VERSION.SDK_INT < 26) return false
         return try {
             enterPictureInPictureMode(buildPipParams())
         } catch (_: IllegalStateException) {
@@ -82,6 +89,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // The user-facing PiP toggle lives in app settings; mirror it into a
+        // volatile flag so onUserLeaveHint (called off the compose tree) can
+        // consult it without touching DataStore on the system callback path.
+        lifecycleScope.launch {
+            AppSettingsStore(applicationContext).pipEnabled.collect { enabled ->
+                pipEnabledBySetting = enabled
+            }
+        }
         setContent {
             IcseeTheme {
                 val nav = rememberNavStack()
@@ -132,6 +147,7 @@ class MainActivity : ComponentActivity() {
                         onAddDiscovered = { beacon -> nav.push(Screen.CameraSettings(null, prefillBeacon = beacon)) },
                         onPairBluetooth = { nav.push(Screen.BlePairing) },
                         onOpenSettings = { id -> nav.push(Screen.CameraSettings(id)) },
+                        onOpenAppSettings = { nav.push(Screen.AppSettings) },
                     )
                     is Screen.CameraSettings -> CameraSettingsScreen(
                         cameraId = current.cameraId,
@@ -190,6 +206,9 @@ class MainActivity : ComponentActivity() {
                     is Screen.LivePager -> LivePagerScreen(
                         startCameraId = current.startCameraId,
                         onOpenLive = { id -> nav.push(Screen.LiveControl(id)) },
+                        onBack = { nav.pop() },
+                    )
+                    is Screen.AppSettings -> AppSettingsScreen(
                         onBack = { nav.pop() },
                     )
                 }

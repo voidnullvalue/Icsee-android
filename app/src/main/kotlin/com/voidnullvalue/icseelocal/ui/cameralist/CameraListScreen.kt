@@ -71,6 +71,7 @@ fun CameraListScreen(
     onAddDiscovered: (DiscoveryBeacon) -> Unit,
     onPairBluetooth: () -> Unit,
     onOpenSettings: (String) -> Unit,
+    onOpenAppSettings: () -> Unit,
     viewModel: CameraListViewModel = viewModel(),
 ) {
     val saved by viewModel.savedCameras.collectAsState()
@@ -96,6 +97,9 @@ fun CameraListScreen(
         actions = {
             IconButton(onClick = onOpenGrid, enabled = saved.isNotEmpty()) {
                 Icon(Icons.Default.GridView, contentDescription = "Multi-view grid")
+            }
+            IconButton(onClick = onOpenAppSettings) {
+                Icon(Icons.Default.Settings, contentDescription = "App settings")
             }
         },
         floatingActionButton = {
