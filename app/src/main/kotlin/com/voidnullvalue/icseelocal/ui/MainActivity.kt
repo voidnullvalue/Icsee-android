@@ -22,6 +22,7 @@ import com.voidnullvalue.icseelocal.ui.diagnostics.DiagnosticsScreen
 import com.voidnullvalue.icseelocal.ui.grid.CameraGridScreen
 import com.voidnullvalue.icseelocal.ui.live.LiveControlViewModel
 import com.voidnullvalue.icseelocal.ui.live.LiveControlWithAvTalk
+import com.voidnullvalue.icseelocal.ui.pager.LivePagerScreen
 import com.voidnullvalue.icseelocal.ui.settings.CameraSettingsScreen
 import com.voidnullvalue.icseelocal.ui.theme.IcseeTheme
 
@@ -125,6 +126,7 @@ class MainActivity : ComponentActivity() {
                     is Screen.CameraList -> CameraListScreen(
                         onOpenCamera = { id -> nav.push(Screen.LiveControl(id)) },
                         onOpenGrid = { nav.push(Screen.CameraGrid) },
+                        onOpenPager = { id -> nav.push(Screen.LivePager(id)) },
                         onAddManual = { nav.push(Screen.CameraSettings(null)) },
                         onAddDiscovered = { beacon -> nav.push(Screen.CameraSettings(null, prefillBeacon = beacon)) },
                         onPairBluetooth = { nav.push(Screen.BlePairing) },
@@ -181,6 +183,11 @@ class MainActivity : ComponentActivity() {
                         onCancel = { nav.pop() },
                     )
                     is Screen.CameraGrid -> CameraGridScreen(
+                        onOpenLive = { id -> nav.push(Screen.LiveControl(id)) },
+                        onBack = { nav.pop() },
+                    )
+                    is Screen.LivePager -> LivePagerScreen(
+                        startCameraId = current.startCameraId,
                         onOpenLive = { id -> nav.push(Screen.LiveControl(id)) },
                         onBack = { nav.pop() },
                     )
