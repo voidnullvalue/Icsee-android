@@ -25,7 +25,6 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
@@ -68,7 +67,6 @@ import kotlinx.coroutines.delay
 fun CameraListScreen(
     onOpenCamera: (String) -> Unit,
     onOpenGrid: () -> Unit,
-    onOpenPager: (String?) -> Unit,
     onAddManual: () -> Unit,
     onAddDiscovered: (DiscoveryBeacon) -> Unit,
     onPairBluetooth: () -> Unit,
@@ -96,9 +94,6 @@ fun CameraListScreen(
     AppScaffold(
         title = "iCSee Local Control",
         actions = {
-            IconButton(onClick = { onOpenPager(null) }, enabled = saved.isNotEmpty()) {
-                Icon(Icons.Default.Swipe, contentDescription = "Swipe view")
-            }
             IconButton(onClick = onOpenGrid, enabled = saved.isNotEmpty()) {
                 Icon(Icons.Default.GridView, contentDescription = "Multi-view grid")
             }

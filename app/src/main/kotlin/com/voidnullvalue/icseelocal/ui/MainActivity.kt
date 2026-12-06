@@ -124,9 +124,10 @@ class MainActivity : ComponentActivity() {
 
                 when (val current = screen) {
                     is Screen.CameraList -> CameraListScreen(
-                        onOpenCamera = { id -> nav.push(Screen.LiveControl(id)) },
+                        // Tapping a camera opens the swipe pager at that camera;
+                        // double-tap a pager page opens the full live control.
+                        onOpenCamera = { id -> nav.push(Screen.LivePager(id)) },
                         onOpenGrid = { nav.push(Screen.CameraGrid) },
-                        onOpenPager = { id -> nav.push(Screen.LivePager(id)) },
                         onAddManual = { nav.push(Screen.CameraSettings(null)) },
                         onAddDiscovered = { beacon -> nav.push(Screen.CameraSettings(null, prefillBeacon = beacon)) },
                         onPairBluetooth = { nav.push(Screen.BlePairing) },
