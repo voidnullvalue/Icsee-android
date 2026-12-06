@@ -181,6 +181,9 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         )
         socket.getOutputStream().flush()
         val frame = decodeFrame(socket) ?: return null
+        // Raw payload on untested firmware is exactly what extends the parser
+        // next time (adb logcat -s DvrIpClient).
+        Log.d(TAG, "$name response (msgId=${frame.msgId}): ${frame.payload.take(500)}")
         // CONFIG_GET_RESPONSE is 1043; anything else (e.g. an error frame) is not a config body.
         if (frame.msgId != MSG_CONFIG_GET_RESPONSE) return null
         return frame.payload
