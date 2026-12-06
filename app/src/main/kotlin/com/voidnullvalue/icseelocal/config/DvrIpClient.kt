@@ -5,13 +5,43 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 
 data class UserAccount(
     val name: String,
     val passwordV2: String?,
 )
+
+/**
+ * Extracts the channel count from a CONFIG_GET response body. Accepts either
+ * a per-channel array under the config's own key ("ChannelTitle", numbered
+ * "Camera.Param" blocks, etc. -- a config key mapping to a JSON array) or the
+ * config envelope itself. A config key present with an EMPTY array counts as
+ * "no data" (null), not zero channels.
+ *
+ * Pure (kotlinx.serialization, no org.json) so it is unit-testable on the
+ * plain JVM like the other parsers in this codebase.
+ */
+fun parseChannelCount(jsonText: String): Int? {
+    return runCatching {
+        val json = Json.parseToJsonElement(jsonText).jsonObject
+        // Response convention (see PROTOCOL_STATUS.md): {"Name":"<config>",
+        // "<config>":<value>,"Ret":100,...}. Look for any config key whose
+        // value is a JSON array; that array's length is the channel count.
+        val reserved = setOf("Name", "Ret", "SessionID")
+        json.entries.asSequence()
+            .filter { it.key !in reserved }
+            .mapNotNull { (_, value) ->
+                (value as? JsonArray)?.takeIf { it.isNotEmpty() }?.size
+            }
+            .firstOrNull()
+    }.getOrNull()
+}
 
 class DvrIpClient(private val host: String, private val port: Int = 34567) {
     private companion object {
@@ -20,6 +50,7 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         const val MSG_LOGIN = 1000
         const val MSG_INFO_GET = 1020
         const val MSG_CONFIG_GET = 1042
+        const val MSG_CONFIG_GET_RESPONSE = 1043
         const val MSG_GET_RANDOM_USER = 1660
     }
 
@@ -102,7 +133,61 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         }
     }
 
-    /** Logs in and returns the SessionID string (e.g. "0x00000010"), or null on failure. */
+    /**
+     * Asks the device how many video channels it has, for multi-channel
+     * NVR/PVR registrators. Uses the same generic CONFIG_GET (1042) mechanism
+     * already live-confirmed for other config catalogs (see PROTOCOL_STATUS.md
+     * "Generic Config Get/Set"), but the "ChannelTitle" / "Camera.Param"
+     * catalog names themselves are NOT live-confirmed in this repo's docs --
+     * callers must tolerate a null result and fall back to manual entry.
+     *
+     * Tries "ChannelTitle" first (one entry per channel on Xiongmai firmware),
+     * then "Camera.Param" (one param block per channel on multi-channel
+     * devices).
+     */
+    suspend fun queryChannelCount(username: String, password: String): Int? = withContext(Dispatchers.IO) {
+        try {
+            val socket = Socket(host, port)
+            socket.soTimeout = 8000
+            try {
+                val sessionIdStr = login(socket, username, password)
+                    ?: return@withContext null
+                val sid = sessionIdStr.removePrefix("0x").toLong(16).toInt()
+
+                for (configName in listOf("ChannelTitle", "Camera.Param")) {
+                    val response = configGet(socket, sid, sessionIdStr, configName) ?: continue
+                    parseChannelCount(response)?.let { return@withContext it }
+                }
+                null
+            } finally {
+                socket.close()
+                // Same teardown courtesy as the settings screen's testConnection.
+                delay(500)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception querying channel count: ${e.message}", e)
+            null
+        }
+    }
+
+    /** One CONFIG_GET round-trip; returns the response payload text or null. */
+    private fun configGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
+        val queryJson = JSONObject().apply {
+            put("Name", name)
+            put("SessionID", sessionIdStr)
+        }
+        socket.getOutputStream().write(
+            encodeFrame(sid, 1, MSG_CONFIG_GET, queryJson.toString().toByteArray() + byteArrayOf(0x0a, 0x00)),
+        )
+        socket.getOutputStream().flush()
+        val frame = decodeFrame(socket) ?: return null
+        // CONFIG_GET_RESPONSE is 1043; anything else (e.g. an error frame) is not a config body.
+        if (frame.msgId != MSG_CONFIG_GET_RESPONSE) return null
+        return frame.payload
+    }
+
+    /**
+     * Logs in and returns the SessionID string (e.g. "0x00000010"), or null on failure. */
     private fun login(socket: Socket, username: String, password: String): String? {
         val loginRequestJson = JSONObject().apply {
             put("EncryptType", "MD5")
