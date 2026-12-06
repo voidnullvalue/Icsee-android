@@ -25,6 +25,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      # This run may have been queued behind another release run that already
+      # bumped the version and pushed (checkout pins the EVENT sha, not the
+      # live branch tip). Rebase onto the current tip first, or the version
+      # read below is stale and `git push origin HEAD:main` is rejected as
+      # non-fast-forward by the bump the earlier run already made.
+      - name: Sync to current main tip
+        run: |
+          git fetch origin main
+          git rebase origin/main
+
       - name: Determine and bump release version
         id: release
         env:
