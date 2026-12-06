@@ -170,19 +170,24 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
             _state.value = _state.value.copy(detecting = true, detectResult = null)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    // Entered credentials FIRST: the user typed a real account
+                    // below, so probe it before any fallback. admin/blank goes
+                    // last (factory account, often expired or wrong on an
+                    // already-provisioned device).
                     val saved = if (s.isExisting) store.credentialsFor(s.id) else null
                     val candidates = listOf(
-                        "admin" to "",
-                        saved?.username to saved?.password,
                         s.username to s.password,
+                        saved?.username to saved?.password,
+                        "admin" to "",
                     ).mapNotNull { (u, p) -> if (!u.isNullOrBlank()) u to (p ?: "") else null }
                         .distinct()
                     val client = DvrIpClient(s.host, s.dvripPort.toIntOrNull() ?: 34567)
                     candidates.firstNotNullOfOrNull { (username, password) ->
                         client.queryChannelCount(username, password)
                     } ?: throw Exception(
-                        "Could not determine the channel count with any known login " +
-                            "(tried ${candidates.size}) — enter it manually.",
+                        "Could not determine the channel count (logins tried: " +
+                            candidates.joinToString(", ") { it.first } +
+                            "). The device did not report a channel list — enter it manually.",
                     )
                 }
             }
