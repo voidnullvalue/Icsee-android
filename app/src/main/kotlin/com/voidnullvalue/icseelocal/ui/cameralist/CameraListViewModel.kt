@@ -86,7 +86,10 @@ class CameraListViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _discovering.value = true
             try {
-                _discovered.value = discoveryClient.discoverOnce()
+                // A device can answer the broadcast probe more than once; the
+                // discovered section is keyed by identityKey, so duplicates in
+                // this list would crash the LazyColumn.
+                _discovered.value = discoveryClient.discoverOnce().distinctBy { it.identityKey }
             } finally {
                 _discovering.value = false
             }
@@ -111,6 +114,7 @@ class CameraListViewModel(application: Application) : AndroidViewModel(applicati
             _discovering.value = true
             try {
                 _discovered.value = discoveryClient.discoverSweep(clean, skipHosts = savedIps)
+                    .distinctBy { it.identityKey }
             } finally {
                 _discovering.value = false
             }
