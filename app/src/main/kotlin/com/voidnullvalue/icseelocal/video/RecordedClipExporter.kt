@@ -133,9 +133,128 @@ class RecordedClipExporter(
         outFile: File,
         onProgress: (Long) -> Unit = {},
     ): File {
+        val durationUs = clipDurationUs(begin, end)
+        // Long clips must never go through the fully-buffered path: download +
+        // parse + mux each hold the whole clip in RAM (a 1-hour HEVC clip is
+        // gigabytes → OOM). Streaming path: RAM bounded, video-only.
+        if (durationUs != null && durationUs >= STREAMING_THRESHOLD_US) {
+            return exportToMp4Streaming(fileName, begin, end, outFile, durationUs, onProgress)
+        }
         val raw = download(fileName, begin, end, onProgress)
-        XmHevcMuxer.writeMp4(raw, outFile, durationUs = clipDurationUs(begin, end))
+        XmHevcMuxer.writeMp4(raw, outFile, durationUs = durationUs)
         return outFile
+    }
+
+    /**
+     * RAM-bounded export for long clips (video-only, no G.711 audio track):
+     * pass 1 streams the raw XM bytes into a temp file while counting frames
+     * from the clean random-access start; pass 2 re-reads the temp file in
+     * chunks, splitting NALs incrementally and feeding MediaMuxer samples.
+     */
+    private suspend fun exportToMp4Streaming(
+        fileName: String,
+        begin: String,
+        end: String,
+        outFile: File,
+        durationUs: Long,
+        onProgress: (Long) -> Unit,
+    ): File {
+        val temp = File.createTempFile("clip_raw_", ".annexb", outFile.parentFile)
+        try {
+            val totalFrames = downloadCounting(fileName, begin, end, temp, onProgress)
+            require(totalFrames > 0) { "no keyframe found while downloading the clip" }
+            remuxFileStreaming(temp, outFile, durationUs, totalFrames, onProgress)
+        } finally {
+            temp.delete()
+        }
+        return outFile
+    }
+
+    /**
+     * Pass 1: Claim/DownloadStart, every media payload appended to [tempFile]
+     * (disk, not RAM) and fed to a [StreamingFrameCounter]. Returns the number
+     * of frames from the clean random-access start.
+     */
+    private suspend fun downloadCounting(
+        fileName: String,
+        begin: String,
+        end: String,
+        tempFile: File,
+        onProgress: (Long) -> Unit,
+    ): Int = coroutineScope {
+        var bytes = 0L
+        var lastReport = 0L
+        val counter = StreamingFrameCounter()
+        java.io.BufferedOutputStream(java.io.FileOutputStream(tempFile)).use { out ->
+            val job = async(start = CoroutineStart.UNDISPATCHED) {
+                transport.incomingFrames
+                    .takeWhile { it.header.payloadLength > 0 }
+                    .filter { frame ->
+                        val p = frame.payload
+                        if (p.isEmpty()) return@filter false
+                        if (p[0] == '{'.code.toByte()) return@filter false
+                        frame.header.messageId == PB_DATA ||
+                            (p.size >= 4 && p[0] == 0.toByte() && p[1] == 0.toByte() && p[2] == 1.toByte())
+                    }
+                    .collect {
+                        out.write(it.payload)
+                        bytes += it.payload.size
+                        counter.feed(it.payload)
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 250) {
+                            onProgress(bytes)
+                            lastReport = now
+                        }
+                    }
+                out.flush()
+                counter.finish()
+                onProgress(bytes)
+            }
+            commandChannel.sendJson(PB_CLAIM, body("Claim", fileName, begin, end))
+            commandChannel.sendJson(PB_CTRL, body("DownloadStart", fileName, begin, end))
+            try {
+                withTimeout(STREAMING_DOWNLOAD_TIMEOUT_MS) { job.await() }
+            } finally {
+                runCatching { commandChannel.sendJson(PB_CTRL, body("DownloadStop", fileName, begin, end)) }
+            }
+        }
+        require(bytes > 0) { "empty stream for export" }
+        require(counter.sawVideoParams) { "no H.264/H.265 parameter sets found in clip" }
+        counter.frames
+    }
+
+    /**
+     * Pass 2: re-read the temp file in bounded chunks, split NALs
+     * incrementally and feed [StreamingClipMuxer]. Nothing larger than one
+     * chunk plus one pending NAL is ever held in RAM.
+     */
+    private fun remuxFileStreaming(
+        tempFile: File,
+        outFile: File,
+        durationUs: Long,
+        totalFrames: Int,
+        onProgress: (Long) -> Unit,
+    ) {
+        val muxer = StreamingClipMuxer(outFile, frameCount = totalFrames, durationUs = durationUs)
+        val splitter = AnnexBStreamSplitter()
+        val buf = ByteArray(STREAMING_READ_CHUNK)
+        try {
+            java.io.BufferedInputStream(java.io.FileInputStream(tempFile)).use { input ->
+                var read: Int
+                while (input.read(buf).also { read = it } > 0) {
+                    val chunk = if (read == buf.size) buf else buf.copyOf(read)
+                    for (nal in splitter.feed(chunk)) muxer.feed(nal)
+                    onProgress(read.toLong())
+                }
+                for (nal in splitter.finish()) muxer.feed(nal)
+            }
+            muxer.finish()
+            require(outFile.exists() && outFile.length() > 0) { "remux produced empty file" }
+        } catch (e: Exception) {
+            muxer.abort()
+            outFile.delete()
+            throw e
+        }
     }
 
     /** Downloads a short prefix and remuxes a tiny MP4 suitable for a first-frame thumb. */
@@ -152,6 +271,24 @@ class RecordedClipExporter(
      * playback matches wall-clock speed (fixed FPS was often too fast).
      */
     suspend fun streamForPlayback(
+        fileName: String,
+        begin: String,
+        end: String,
+        cacheDir: File,
+        onProgress: (Long) -> Unit = {},
+    ): File {
+        // Long clips: same RAM-bounded streaming export as gallery downloads
+        // (video-only), instead of buffering gigabytes before the muxer runs.
+        val durationUs = clipDurationUs(begin, end)
+        if (durationUs != null && durationUs >= STREAMING_THRESHOLD_US) {
+            cacheDir.mkdirs()
+            val finalFile = File(cacheDir, "play_full_${System.currentTimeMillis()}.mp4")
+            return exportToMp4Streaming(fileName, begin, end, finalFile, durationUs, onProgress)
+        }
+        return streamForPlaybackBuffered(fileName, begin, end, cacheDir, onProgress)
+    }
+
+    private suspend fun streamForPlaybackBuffered(
         fileName: String,
         begin: String,
         end: String,
@@ -205,6 +342,12 @@ class RecordedClipExporter(
         private const val THUMB_TIMEOUT_MS = 25_000L
         /** ~first GOP; enough for SPS + IDR on typical XM clips. */
         const val THUMB_PREFIX_BYTES = 768_000L
+
+        /** Clips at least this long export through the RAM-bounded streaming path. */
+        internal val STREAMING_THRESHOLD_US = 15L * 60 * 1_000_000
+        /** A full download of a multi-GB clip over Wi-Fi/LAN legitimately takes minutes. */
+        private const val STREAMING_DOWNLOAD_TIMEOUT_MS = 900_000L
+        private const val STREAMING_READ_CHUNK = 1 shl 20
 
         private val XM_TIME: java.time.format.DateTimeFormatter =
             java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")

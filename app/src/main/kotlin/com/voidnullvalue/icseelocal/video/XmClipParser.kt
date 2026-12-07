@@ -111,7 +111,7 @@ internal object XmClipParser {
      * XM wrapper body after the 1-byte marker: try a few known sub-header lengths,
      * then Annex-B and length-prefixed splits of the remainder.
      */
-    private fun extractFromXmWrapper(wrapperNal: ByteArray): List<ByteArray> {
+    internal fun extractFromXmWrapper(wrapperNal: ByteArray): List<ByteArray> {
         // wrapperNal[0] is the marker (F9/FA/FC/FD); payload follows.
         if (wrapperNal.size < 8) return emptyList()
         val out = ArrayList<ByteArray>()
@@ -172,14 +172,14 @@ internal object XmClipParser {
         return out
     }
 
-    private fun hevcType(nal: ByteArray): Int = (nal[0].toInt() shr 1) and 0x3F
+    internal fun hevcType(nal: ByteArray): Int = (nal[0].toInt() shr 1) and 0x3F
 }
 
 /** Converts an XM private-framed clip to a standard MP4 via [android.media.MediaMuxer]. */
 object XmHevcMuxer {
     /** Fallback when clip Begin/EndTime is missing — many XM recorders are ~12–15 fps. */
     private const val DEFAULT_FPS = 12
-    private val START_CODE = byteArrayOf(0, 0, 0, 1)
+    internal val START_CODE = byteArrayOf(0, 0, 0, 1)
 
     /**
      * @param durationUs optional wall-clock length of the recording (from OPFileQuery
