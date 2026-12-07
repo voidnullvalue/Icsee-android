@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Hd
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Sd
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
@@ -94,6 +95,8 @@ fun CameraStreamPlayer(
     onReconnect: (() -> Unit)? = null,
     onFullscreen: (() -> Unit)? = null,
     onExitFullscreen: (() -> Unit)? = null,
+    /** Shown in fullscreen only: toggles a landscape orientation lock. */
+    onRotate: (() -> Unit)? = null,
     onEnterPip: (() -> Unit)? = null,
     onOverlayVisibilityChanged: ((Boolean) -> Unit)? = null,
 ) {
@@ -237,6 +240,9 @@ fun CameraStreamPlayer(
                         }
                         if (onReconnect != null && !playbackState.isOnAir) {
                             OverlayIconButton(Icons.Default.Refresh, "Reconnect stream", onReconnect)
+                        }
+                        if (fullscreen && onRotate != null) {
+                            OverlayIconButton(Icons.Default.ScreenRotation, "Rotate to landscape", onRotate)
                         }
                         if (!fullscreen && onFullscreen != null) {
                             OverlayIconButton(Icons.Default.Fullscreen, "Fullscreen", onFullscreen)

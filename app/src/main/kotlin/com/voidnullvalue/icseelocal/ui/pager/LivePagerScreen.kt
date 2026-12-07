@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -75,6 +76,7 @@ fun LivePagerScreen(
     val mainActivity = LocalContext.current as? MainActivity
 
     var fullscreen by remember { mutableStateOf(false) }
+    var landscapeLocked by remember { mutableStateOf(false) }
 
     // PiP eligibility while a pager stream is on-air -- mirrors the
     // LiveControlScreen pattern so leaving the app from the pager can PiP too.
@@ -83,17 +85,21 @@ fun LivePagerScreen(
         onDispose { mainActivity?.setPipEligible(false) }
     }
 
-    // Force-landscape chrome-free fullscreen, same pattern as LiveControlScreen:
-    // configChanges on the Activity keeps the nav stack alive across rotation.
-    DisposableEffect(fullscreen) {
-        if (fullscreen) {
-            mainActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-        }
-        onDispose {
+    // Orientation: never forced on fullscreen entry (system auto-rotate stays
+    // in charge); the fullscreen Rotate button explicitly locks landscape,
+    // and leaving fullscreen always releases the lock.
+    DisposableEffect(fullscreen, landscapeLocked) {
+        if (fullscreen && landscapeLocked) {
+            mainActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
             mainActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
+        onDispose { mainActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
     }
-    BackHandler(enabled = fullscreen) { fullscreen = false }
+    BackHandler(enabled = fullscreen) {
+        fullscreen = false
+        landscapeLocked = false
+    }
 
     val pagerState = rememberPagerState(initialPage = 0) { entries.size }
     val settledPage = pagerState.settledPage
@@ -152,7 +158,8 @@ fun LivePagerScreen(
                                 onToggleQuality = viewModel::toggleQuality,
                                 onReconnect = viewModel::reconnect,
                                 onFullscreen = { fullscreen = true },
-                                onExitFullscreen = { fullscreen = false },
+                                onExitFullscreen = { fullscreen = false; landscapeLocked = false },
+                                onRotate = { landscapeLocked = !landscapeLocked },
                             )
                         }
                     } else {
@@ -197,6 +204,36 @@ private fun LivePagerPage(
     ) {
         if (playerContent != null) {
             playerContent()
+            // The shared ExoPlayer keeps the PREVIOUS page's last decoded frame
+            // while the newly-settled page is still connecting -- without this
+            // cover, swiping between channels flashes the wrong channel. Opaque
+            // placeholder until the stream is actually on-air.
+            if (active && !playbackState.isOnAir) {
+                Box(
+                    Modifier.fillMaxSize().background(Color.Black),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (playbackState is RtspPlayerState.Connecting ||
+                            playbackState is RtspPlayerState.Reconnecting
+                        ) {
+                            CircularProgressIndicator(
+                                Modifier.size(36.dp),
+                                color = Color.White,
+                                strokeWidth = 3.dp,
+                            )
+                            Text(
+                                "Connecting ${entry.label}…",
+                                color = Color.White.copy(alpha = 0.8f),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 10.dp),
+                            )
+                        } else {
+                            PlaybackStatusChip(playbackState)
+                        }
+                    }
+                }
+            }
         } else {
             Column(
                 Modifier.fillMaxSize(),
