@@ -12,7 +12,7 @@ class AnnexBStreamSplitterTest {
     fun `splits NALs fed in one chunk`() {
         val s = AnnexBStreamSplitter()
         val data = sc3 + nal(0x65) + sc3 + nal(0x41)
-        val out = s.feed(data) + s.finish()
+        val out = (s.feed(data) + s.finish()).map { it.second }
         assertEquals(2, out.size)
         assertEquals(nal(0x65).toList(), out[0].toList())
         assertEquals(nal(0x41).toList(), out[1].toList())
@@ -24,8 +24,8 @@ class AnnexBStreamSplitterTest {
         val data = sc3 + nal(0x65) + sc3 + nal(0x41) + sc3 + nal(0x26)
         val results = mutableListOf<List<ByteArray>>()
         // Feed byte-by-byte: any boundary position must produce identical NALs.
-        for (b in data) results += s.feed(byteArrayOf(b))
-        results += s.finish()
+        for (b in data) results += s.feed(byteArrayOf(b)).map { it.second }
+        results += s.finish().map { it.second }
         val out = results.flatten()
         assertEquals(3, out.size)
         assertEquals(nal(0x65).toList(), out[0].toList())
@@ -37,7 +37,7 @@ class AnnexBStreamSplitterTest {
     fun `four-byte start codes leave no zero on the previous NAL`() {
         val s = AnnexBStreamSplitter()
         val data = sc3 + nal(0x65) + sc4 + nal(0x41)
-        val out = s.feed(data) + s.finish()
+        val out = (s.feed(data) + s.finish()).map { it.second }
         assertEquals(2, out.size)
         assertEquals(nal(0x65).toList(), out[0].toList())
     }
@@ -53,10 +53,10 @@ class AnnexBStreamSplitterTest {
         var i = 0
         while (i < data.size) {
             val n = minOf(3, data.size - i)
-            streamed += s.feed(data.copyOfRange(i, i + n))
+            streamed += s.feed(data.copyOfRange(i, i + n)).map { it.second }
             i += n
         }
-        streamed += s.finish()
+        streamed += s.finish().map { it.second }
         assertEquals(expected.size, streamed.size)
         expected.forEachIndexed { idx, n ->
             org.junit.Assert.assertArrayEquals("NAL #$idx", n, streamed[idx])

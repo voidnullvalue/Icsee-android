@@ -185,13 +185,24 @@ object XmHevcMuxer {
      * @param durationUs optional wall-clock length of the recording (from OPFileQuery
      * Begin/EndTime). When set, frame timestamps are spaced across that duration so
      * ExoPlayer 1× matches real time instead of a guessed FPS.
+     * @param trimStartUs/@param trimEndUs optional wall-clock window (µs from file
+     * start): frames outside it are dropped and the rest is re-based to PTS 0
+     * (the device ignores time bounds in ByName downloads, so time-range
+     * requests trim here).
      */
-    fun writeMp4(raw: ByteArray, outFile: java.io.File, durationUs: Long? = null, fps: Int = DEFAULT_FPS) {
+    fun writeMp4(
+        raw: ByteArray,
+        outFile: java.io.File,
+        durationUs: Long? = null,
+        fps: Int = DEFAULT_FPS,
+        trimStartUs: Long = 0L,
+        trimEndUs: Long = Long.MAX_VALUE,
+    ) {
         val audioAlaw = XmClipAudio.extractAlaw(raw)
         val aac = if (audioAlaw.isNotEmpty()) XmClipAudio.encodeAac(audioAlaw) else null
         when (val parsed = XmClipParser.parse(raw)) {
-            is XmClipParser.Parsed.Hevc -> writeHevc(parsed.track, outFile, durationUs, fps, aac)
-            is XmClipParser.Parsed.Avc -> writeAvc(parsed.track, outFile, durationUs, fps, aac)
+            is XmClipParser.Parsed.Hevc -> writeHevc(parsed.track, outFile, durationUs, fps, aac, trimStartUs, trimEndUs)
+            is XmClipParser.Parsed.Avc -> writeAvc(parsed.track, outFile, durationUs, fps, aac, trimStartUs, trimEndUs)
         }
     }
 
@@ -201,6 +212,8 @@ object XmHevcMuxer {
         durationUs: Long?,
         fps: Int,
         aac: XmClipAudio.AacTrack?,
+        trimStartUs: Long,
+        trimEndUs: Long,
     ) {
         val (w, h) = HevcSps.dimensions(track.sps)
         require(w > 0 && h > 0) { "invalid HEVC dimensions ${w}x$h" }
@@ -216,7 +229,7 @@ object XmHevcMuxer {
             }
             setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(csd.toByteArray()))
         }
-        muxAnnexB(format, frames, outFile, durationUs, fps, aac) { nal -> hevcIsIdrOrBla(nal) }
+        muxAnnexB(format, frames, outFile, durationUs, fps, aac, trimStartUs, trimEndUs) { nal -> hevcIsIdrOrBla(nal) }
     }
 
     private fun writeAvc(
@@ -225,6 +238,8 @@ object XmHevcMuxer {
         durationUs: Long?,
         fps: Int,
         aac: XmClipAudio.AacTrack?,
+        trimStartUs: Long,
+        trimEndUs: Long,
     ) {
         val (w, h) = AvcSps.dimensions(track.sps)
         require(w > 0 && h > 0) { "invalid AVC dimensions ${w}x$h" }
@@ -234,7 +249,7 @@ object XmHevcMuxer {
             setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(START_CODE + track.sps))
             track.pps?.let { setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(START_CODE + it)) }
         }
-        muxAnnexB(format, frames, outFile, durationUs, fps, aac) { nal ->
+        muxAnnexB(format, frames, outFile, durationUs, fps, aac, trimStartUs, trimEndUs) { nal ->
             (nal[0].toInt() and 0x1F) == 5
         }
     }
@@ -286,6 +301,8 @@ object XmHevcMuxer {
         durationUs: Long?,
         fps: Int,
         aac: XmClipAudio.AacTrack?,
+        trimStartUs: Long,
+        trimEndUs: Long,
         isKey: (ByteArray) -> Boolean,
     ) {
         outFile.parentFile?.mkdirs()
@@ -296,7 +313,7 @@ object XmHevcMuxer {
             val audioIdx = aac?.let { XmClipAudio.addToMuxer(muxer, it) }
             muxer.start()
             val info = android.media.MediaCodec.BufferInfo()
-            val frameDurUs = when {
+            val fileFrameDurUs = when {
                 durationUs != null && durationUs > 0 && frames.isNotEmpty() ->
                     (durationUs / frames.size).coerceAtLeast(1_000L)
                 else -> 1_000_000L / fps.coerceAtLeast(1)
@@ -309,19 +326,27 @@ object XmHevcMuxer {
             val audioSamples = aac?.samples.orEmpty()
             val audioDur = aac?.sampleDurUs ?: 0L
             while (vi < frames.size || (audioIdx != null && ai < audioSamples.size)) {
-                val vPts = if (vi < frames.size) vi * frameDurUs else Long.MAX_VALUE
+                // Video frames are mapped into the FILE's wall-clock domain; a
+                // frame outside the trim window is skipped, and kept frames are
+                // re-based to PTS 0 at the window start.
+                val vWall = if (vi < frames.size) vi * fileFrameDurUs else Long.MAX_VALUE
                 val aPts = if (audioIdx != null && ai < audioSamples.size) ai * audioDur else Long.MAX_VALUE
-                if (vPts <= aPts) {
+                if (vWall <= aPts) {
                     val nal = frames[vi]
-                    val sample = ByteArray(4 + nal.size).also {
+                    if (vWall < trimStartUs || vWall >= trimEndUs) {
+                        vi++
+                        continue
+                    }
+                    val nal2 = nal
+                    val sample = ByteArray(4 + nal2.size).also {
                         it[0] = 0; it[1] = 0; it[2] = 0; it[3] = 1
-                        System.arraycopy(nal, 0, it, 4, nal.size)
+                        System.arraycopy(nal2, 0, it, 4, nal2.size)
                     }
                     info.set(
                         0,
                         sample.size,
-                        vPts,
-                        if (isKey(nal)) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
+                        vWall - trimStartUs,
+                        if (isKey(nal2)) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
                     )
                     muxer.writeSampleData(videoIdx, java.nio.ByteBuffer.wrap(sample), info)
                     vi++

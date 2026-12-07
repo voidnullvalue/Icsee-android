@@ -201,9 +201,6 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     /** Channel override from the swipe pager (0 = the descriptor's own channel). */
     private var activeChannelIndex: Int = 0
 
-    /** SessionID the camera clock was already auto-synced for (one shot per session). */
-    private var clockSyncedSessionId: UInt? = null
-
     /** 0-based DVRIP channel the current focus targets. */
     private val focusedChannel: Int get() = (camera?.channel ?: 0) + activeChannelIndex
 
@@ -294,14 +291,13 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 _state.value = _state.value.copy(connectionState = connState)
                 if (connState is ConnectionState.Authenticated) {
                     configChannel = DvripConfigChannel(manager.controlTransport!!, manager.commandChannel!!, connState.sessionId, getApplication())
-                    // Show the camera time immediately, before any recordings UI.
+                    // Read-only time query so the recordings screen shows the
+                    // device clock immediately. Deliberately NO automatic clock
+                    // sync: OPTimeSetting overwrites the device clock with the
+                    // phone's time, which is wrong when timezones differ or the
+                    // NVR clock is NTP-managed. "Set clock" stays a manual button.
                     refreshTime()
                     refreshAll()
-                    // Recordings are keyed by the CAMERA's clock, and NVRs boot
-                    // with a stale/unsynced clock -- sync it to the phone once
-                    // per session acquisition, automatically. The manual
-                    // "Set clock" button stays as a fallback.
-                    autoSyncClock(connState.sessionId)
                 }
             }
         }
@@ -740,10 +736,6 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                         return@launch
                     }
                 val ch = focusedChannel
-                // The day list is computed from the CAMERA's dates: sync the
-                // camera clock first (one shot per session, quiet on failure),
-                // otherwise a freshly-booted NVR lists days from its stale clock.
-                syncClockOnce(sid)
                 val storageJson = "{\"Name\":\"StorageInfo\",\"StorageInfo\":{},\"SessionID\":\"0x%08x\"}".format(sid.toLong())
                 val storageText = sendAndAwait(transport, channel, DvripMessageIds.INFO_GET, DvripMessageIds.INFO_GET_RESPONSE, storageJson)
                 val storageDays = recordedDays(storageText)
@@ -894,62 +886,16 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    /** Sets the camera clock to the phone's current local time (`OPTimeSetting`, msg 1450). */
-    fun setCameraClock() {
-        val manager = sessionManager ?: return
-        val transport = manager.controlTransport ?: return
-        val channel = manager.commandChannel ?: return
-        val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId ?: return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, errorMessage = null, statusMessage = null)
-            runCatching {
-                val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-                val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"0x%08x\"}".format(sid.toLong())
-                val text = sendAndAwait(transport, channel, DvripMessageIds.MACHINE_CONTROL, DvripMessageIds.MACHINE_CONTROL + 1, json)
-                val ret = text?.let { Regex("\"Ret\"\\s*:\\s*(\\d+)").find(it)?.groupValues?.get(1) }
-                if (ret == "100") _state.value = _state.value.copy(statusMessage = "Camera clock set to $now", deviceTime = now)
-                else _state.value = _state.value.copy(errorMessage = "Set clock failed (Ret=$ret)")
-            }.onFailure { _state.value = _state.value.copy(errorMessage = it.message ?: "Set clock failed") }
-            _state.value = _state.value.copy(busy = false)
-        }
-    }
-
-    /**
-     * Quiet clock sync on every fresh session acquisition (guard: one shot per
-     * SessionID, so a re-login after a retry doesn't re-issue the command).
-     * No busy flag -- it must not flicker the recordings UI on open.
-     */
-    private fun autoSyncClock(sid: UInt) {
-        viewModelScope.launch { syncClockOnce(sid) }
-    }
-
-    /**
-     * One OPTimeSetting sync per session, suspending until the camera answers.
-     * Callers that need a fresh camera clock BEFORE a query (the recordings
-     * day list is computed from the camera's dates) await it inline; failures
-     * are swallowed -- a wrong clock must not break the recordings load.
-     */
-    private suspend fun syncClockOnce(sid: UInt) {
-        if (clockSyncedSessionId == sid) return
-        clockSyncedSessionId = sid
-        val manager = sessionManager ?: return
-        val transport = manager.controlTransport ?: return
-        val channel = manager.commandChannel ?: return
-        runCatching {
-            val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-            val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"0x%08x\"}".format(sid.toLong())
-            sendAndAwait(transport, channel, DvripMessageIds.MACHINE_CONTROL, DvripMessageIds.MACHINE_CONTROL + 1, json, timeoutMillis = 3000)
-        }
-        // Reflect the (possibly corrected) camera time in the UI.
-        refreshTime()
-    }
-
     private fun parseRecordings(responseText: String): List<RecordedFile> {
         val root = runCatching { Json.parseToJsonElement(responseText) as? JsonObject }.getOrNull() ?: return emptyList()
         val arr = (root["OPFileQuery"] as? kotlinx.serialization.json.JsonArray) ?: return emptyList()
         return arr.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
             fun s(k: String) = o[k]?.jsonPrimitive?.content ?: ""
+            android.util.Log.d(
+                "ClipExport",
+                "OPFileQuery: FileName=${s("FileName")} BeginTime=${s("BeginTime")} FileLength=${s("FileLength")} raw=${o["FileLength"]}",
+            )
             RecordedFile(
                 beginTime = s("BeginTime"),
                 endTime = s("EndTime"),
@@ -1325,11 +1271,26 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     ): File {
         var totalBytes = 0L
         val partFiles = ArrayList<File>()
-        for (clip in clips) {
+        for (clip in clips.distinctBy { it.beginTime to it.endTime }) {
             val part = File(cacheDir, "part_${partFiles.size}.mp4")
-            exporter.exportToMp4(clip.fileName, clip.beginTime, clip.endTime, part) { bytes ->
-                onProgress(totalBytes + bytes)
-            }
+            // Hourly storage segments overlap the requested range. The device
+            // ignores time bounds in downloads (streams from the window start
+            // to the segment's end), so the requested window is applied on the
+            // remux side, and the transfer is bounded by the segment's
+            // FileLength-scaled budget. Duplicate query entries (same times,
+            // different stream tags) are deduped above.
+            val dlBegin = maxOf(clip.beginTime, rangeBegin)
+            val dlEnd = minOf(clip.endTime, rangeEnd)
+            exporter.exportToMp4(
+                fileName = clip.fileName,
+                fileBegin = clip.beginTime,
+                fileEnd = clip.endTime,
+                outFile = part,
+                onProgress = { bytes -> onProgress(totalBytes + bytes) },
+                trimBegin = dlBegin,
+                trimEnd = dlEnd,
+                fileSizeKb = RecordedClipExporter.parseFileLengthKb(clip.sizeText),
+            )
             totalBytes += part.length()
             onProgress(totalBytes)
             partFiles += part
@@ -1438,9 +1399,15 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                         val app = getApplication<Application>()
                         val exporter = RecordedClipExporter(ready.transport, ready.channel, ready.sessionId)
                         val temp = File(app.cacheDir, "recording_${System.currentTimeMillis()}.mp4")
-                        exporter.exportToMp4(clip.fileName, clip.beginTime, clip.endTime, temp) { bytes ->
-                            _state.value = _state.value.copy(downloadProgressBytes = bytes)
-                        }
+                        exporter.exportToMp4(
+                            fileName = clip.fileName,
+                            fileBegin = clip.beginTime,
+                            fileEnd = clip.endTime,
+                            outFile = temp,
+                            onProgress = { bytes ->
+                                _state.value = _state.value.copy(downloadProgressBytes = bytes)
+                            },
+                        )
                         val name = "icsee_${clip.beginTime.replace(Regex("[^0-9]"), "")}.mp4"
                         val saved = RecordedVideoStore.save(app, temp, name)
                         runCatching { temp.delete() }
