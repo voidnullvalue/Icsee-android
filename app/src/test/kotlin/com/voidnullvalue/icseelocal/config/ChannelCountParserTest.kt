@@ -59,3 +59,39 @@ class ChannelCountParserTest {
         assertNull(parseChannelCount(json))
     }
 }
+
+class SystemInfoChannelCountTest {
+    @Test
+    fun `DigChannel counts digital channels on hybrid NVR firmware`() {
+        // Live-probed from an NBD88X16S-KL-V3 (V4.03.R11.C6380251) where all
+        // Camera.*/ChannelTitle config catalogs answer Ret 607.
+        val json = """
+            {"Name":"SystemInfo","Ret":100,"SessionID":"0x12d","SystemInfo":{
+              "AlarmInChannel":0,"AlarmOutChannel":0,"AudioInChannel":0,
+              "DigChannel":10,"ExtraChannel":0,
+              "HardWare":"NBD88X16S-KL-V3","SerialNo":"f20bf1450e8c3b2cpaa4",
+              "TalkInChannel":1,"TalkOutChannel":1
+            }}
+        """.trimIndent()
+        assertEquals(10, parseChannelCountFromSystemInfo(json))
+    }
+
+    @Test
+    fun `VideoInChannel and DigChannel sum on hybrid devices`() {
+        val json = """
+            {"SystemInfo":{"VideoInChannel":6,"DigChannel":10}}
+        """.trimIndent()
+        assertEquals(16, parseChannelCountFromSystemInfo(json))
+    }
+
+    @Test
+    fun `zero channels is no data`() {
+        assertNull(parseChannelCountFromSystemInfo("""{"SystemInfo":{"DigChannel":0}}"""))
+    }
+
+    @Test
+    fun `missing SystemInfo is null`() {
+        assertNull(parseChannelCountFromSystemInfo("""{"Name":"SystemInfo","Ret":100}"""))
+        assertNull(parseChannelCountFromSystemInfo("garbage"))
+    }
+}

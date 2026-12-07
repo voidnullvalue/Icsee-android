@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 
@@ -43,12 +44,31 @@ fun parseChannelCount(jsonText: String): Int? {
     }.getOrNull()
 }
 
+/**
+ * Channel count from the INFO_GET "SystemInfo" catalog: analog video inputs
+ * (`VideoInChannel`, absent on IP-only firmware) plus digital channels
+ * (`DigChannel`). Probed live on an NBD88X16S-KL-V3 hybrid NVR
+ * (V4.03.R11.C6380251) where every ChannelTitle/Camera.* config catalog
+ * answers Ret 607 -- SystemInfo's DigChannel=10 was the only channel-count
+ * source (see tools/live/probe_channels.py).
+ */
+fun parseChannelCountFromSystemInfo(jsonText: String): Int? {
+    return runCatching {
+        val info = Json.parseToJsonElement(jsonText).jsonObject["SystemInfo"]?.jsonObject
+            ?: return@runCatching null
+        fun intField(name: String): Int =
+            (info[name] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+        (intField("VideoInChannel") + intField("DigChannel")).takeIf { it > 0 }
+    }.getOrNull()
+}
+
 class DvrIpClient(private val host: String, private val port: Int = 34567) {
     private companion object {
         const val TAG = "DvrIpClient"
         const val SOFIA_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
         const val MSG_LOGIN = 1000
         const val MSG_INFO_GET = 1020
+        const val MSG_INFO_GET_RESPONSE = 1021
         const val MSG_CONFIG_GET = 1042
         const val MSG_CONFIG_GET_RESPONSE = 1043
         const val MSG_GET_RANDOM_USER = 1660
@@ -158,6 +178,12 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
                     val response = configGet(socket, sid, sessionIdStr, configName) ?: continue
                     parseChannelCount(response)?.let { return@withContext it }
                 }
+                // Hybrid NVR firmware without the Camera.*/ChannelTitle config
+                // catalogs (they all answer Ret 607) still exposes the channel
+                // count in the SystemInfo info catalog (VideoInChannel +
+                // DigChannel).
+                val sysInfo = infoGet(socket, sid, sessionIdStr, "SystemInfo") ?: return@withContext null
+                parseChannelCountFromSystemInfo(sysInfo)?.let { return@withContext it }
                 null
             } finally {
                 socket.close()
@@ -186,6 +212,21 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         Log.d(TAG, "$name response (msgId=${frame.msgId}): ${frame.payload.take(500)}")
         // CONFIG_GET_RESPONSE is 1043; anything else (e.g. an error frame) is not a config body.
         if (frame.msgId != MSG_CONFIG_GET_RESPONSE) return null
+        return frame.payload
+    }
+
+    /** One INFO_GET round-trip; returns the response payload text or null. */
+    private fun infoGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
+        val queryJson = JSONObject().apply {
+            put("Name", name)
+            put("SessionID", sessionIdStr)
+        }
+        socket.getOutputStream().write(
+            encodeFrame(sid, 1, MSG_INFO_GET, queryJson.toString().toByteArray() + byteArrayOf(0x0a, 0x00)),
+        )
+        socket.getOutputStream().flush()
+        val frame = decodeFrame(socket) ?: return null
+        if (frame.msgId != MSG_INFO_GET_RESPONSE) return null
         return frame.payload
     }
 
