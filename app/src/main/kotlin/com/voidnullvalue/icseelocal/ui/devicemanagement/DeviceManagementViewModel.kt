@@ -200,6 +200,9 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     /** Channel override from the swipe pager (0 = the descriptor's own channel). */
     private var activeChannelIndex: Int = 0
 
+    /** SessionID the camera clock was already auto-synced for (one shot per session). */
+    private var clockSyncedSessionId: UInt? = null
+
     /** 0-based DVRIP channel the current focus targets. */
     private val focusedChannel: Int get() = (camera?.channel ?: 0) + activeChannelIndex
 
@@ -291,6 +294,11 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 if (connState is ConnectionState.Authenticated) {
                     configChannel = DvripConfigChannel(manager.controlTransport!!, manager.commandChannel!!, connState.sessionId, getApplication())
                     refreshAll()
+                    // Recordings are keyed by the CAMERA's clock, and NVRs boot
+                    // with a stale/unsynced clock -- sync it to the phone once
+                    // per session acquisition, automatically. The manual
+                    // "Set clock" button stays as a fallback.
+                    autoSyncClock(connState.sessionId)
                 }
             }
         }
@@ -875,6 +883,28 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 else _state.value = _state.value.copy(errorMessage = "Set clock failed (Ret=$ret)")
             }.onFailure { _state.value = _state.value.copy(errorMessage = it.message ?: "Set clock failed") }
             _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * Quiet clock sync on every fresh session acquisition (guard: one shot per
+     * SessionID, so a re-login after a retry doesn't re-issue the command).
+     * No busy flag -- it must not flicker the recordings UI on open.
+     */
+    private fun autoSyncClock(sid: UInt) {
+        if (clockSyncedSessionId == sid) return
+        clockSyncedSessionId = sid
+        val manager = sessionManager ?: return
+        val transport = manager.controlTransport ?: return
+        val channel = manager.commandChannel ?: return
+        viewModelScope.launch {
+            runCatching {
+                val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"0x%08x\"}".format(sid.toLong())
+                sendAndAwait(transport, channel, DvripMessageIds.MACHINE_CONTROL, DvripMessageIds.MACHINE_CONTROL + 1, json, timeoutMillis = 3000)
+            }
+            // Reflect the (possibly corrected) camera time in the UI.
+            refreshTime()
         }
     }
 
