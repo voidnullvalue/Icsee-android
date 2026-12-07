@@ -6,8 +6,7 @@ import com.voidnullvalue.icseelocal.discovery.DiscoveryBeacon
 sealed class Screen {
     data object CameraList : Screen()
     data class CameraSettings(val cameraId: String?, val prefillBeacon: DiscoveryBeacon? = null, val prefillBle: BlePairedCamera? = null) : Screen()
-    /** Full live control; [channelIndex] overrides the descriptor channel for
-     *  multi-channel devices (0 = the descriptor's own channel). */
+    /** Full live control; [channelIndex] selects the device channel to open. */
     data class LiveControl(val cameraId: String, val channelIndex: Int = 0) : Screen()
     data class Diagnostics(val cameraId: String) : Screen()
     data class DeviceManagement(val cameraId: String) : Screen()
@@ -17,6 +16,5 @@ sealed class Screen {
     data class PlaybackBrowser(val cameraId: String, val channelIndex: Int = 0) : Screen()
     data object BlePairing : Screen()
     data object CameraGrid : Screen()
-    data class LivePager(val startCameraId: String? = null) : Screen()
     data object AppSettings : Screen()
 }

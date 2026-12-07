@@ -26,7 +26,6 @@ import com.voidnullvalue.icseelocal.ui.diagnostics.DiagnosticsScreen
 import com.voidnullvalue.icseelocal.ui.grid.CameraGridScreen
 import com.voidnullvalue.icseelocal.ui.live.LiveControlViewModel
 import com.voidnullvalue.icseelocal.ui.live.LiveControlWithAvTalk
-import com.voidnullvalue.icseelocal.ui.pager.LivePagerScreen
 import com.voidnullvalue.icseelocal.ui.settings.CameraSettingsScreen
 import com.voidnullvalue.icseelocal.ui.theme.IcseeTheme
 
@@ -143,9 +142,7 @@ class MainActivity : ComponentActivity() {
 
                 when (val current = screen) {
                     is Screen.CameraList -> CameraListScreen(
-                        // Tapping a camera opens the swipe pager at that camera;
-                        // double-tap a pager page opens the full live control.
-                        onOpenCamera = { id -> nav.push(Screen.LivePager(id)) },
+                        onOpenCamera = { id -> nav.push(Screen.LiveControl(id)) },
                         onOpenGrid = { nav.push(Screen.CameraGrid) },
                         onAddManual = { nav.push(Screen.CameraSettings(null)) },
                         onAddDiscovered = { beacon -> nav.push(Screen.CameraSettings(null, prefillBeacon = beacon)) },
@@ -161,19 +158,35 @@ class MainActivity : ComponentActivity() {
                     )
                     is Screen.LiveControl -> LiveControlWithAvTalk(
                         cameraId = current.cameraId,
-                        onOpenDiagnostics = { nav.push(Screen.Diagnostics(current.cameraId)) },
-                        onOpenDeviceManagement = { nav.push(Screen.DeviceManagement(current.cameraId)) },
-                        onOpenImageSettings = { nav.push(Screen.ImageSettings(current.cameraId)) },
+                        // Menu/navigation targets follow the camera the user has
+                        // SWIPED to (viewModel state), not the nav stack's
+                        // original camera — the pager changed it.
+                        onOpenDiagnostics = {
+                            nav.push(Screen.Diagnostics(liveControlViewModel.currentCameraId ?: current.cameraId))
+                        },
+                        onOpenDeviceManagement = {
+                            nav.push(Screen.DeviceManagement(liveControlViewModel.currentCameraId ?: current.cameraId))
+                        },
+                        onOpenImageSettings = {
+                            nav.push(Screen.ImageSettings(liveControlViewModel.currentCameraId ?: current.cameraId))
+                        },
                         onOpenMotionDetect = {
                             nav.push(
                                 Screen.ConfigEditor(
-                                    current.cameraId,
+                                    liveControlViewModel.currentCameraId ?: current.cameraId,
                                     "Detect.MotionDetect",
                                     "Motion detection",
                                 ),
                             )
                         },
-                        onOpenFullRecordings = { nav.push(Screen.PlaybackBrowser(current.cameraId, current.channelIndex)) },
+                        onOpenFullRecordings = {
+                            nav.push(
+                                Screen.PlaybackBrowser(
+                                    liveControlViewModel.currentCameraId ?: current.cameraId,
+                                    liveControlViewModel.currentChannelIndex,
+                                ),
+                            )
+                        },
                         onBack = { nav.pop() },
                         liveControlViewModel = liveControlViewModel,
                         deviceManagementViewModel = deviceManagementViewModel,
@@ -205,12 +218,6 @@ class MainActivity : ComponentActivity() {
                     )
                     is Screen.CameraGrid -> CameraGridScreen(
                         onOpenLive = { id -> nav.push(Screen.LiveControl(id)) },
-                        onBack = { nav.pop() },
-                    )
-                    is Screen.LivePager -> LivePagerScreen(
-                        startCameraId = current.startCameraId,
-                        onOpenLive = { id, channelIndex -> nav.push(Screen.LiveControl(id, channelIndex)) },
-                        onOpenRecordings = { id, channelIndex -> nav.push(Screen.PlaybackBrowser(id, channelIndex)) },
                         onBack = { nav.pop() },
                     )
                     is Screen.AppSettings -> AppSettingsScreen(

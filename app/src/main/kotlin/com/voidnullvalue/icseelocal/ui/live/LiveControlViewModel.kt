@@ -44,6 +44,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -65,6 +67,32 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     // CameraSessionManagers -- it acquires the shared one for the camera it's showing
     // and releases it, so live view and device management share one login per camera.
     private val registry = (application as IcseeApplication).sessionRegistry
+
+    /** All saved cameras, for the in-live swipe pager (cameras x channels). */
+    val cameras: StateFlow<List<CameraDescriptor>> = store.cameras
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** The pager entry currently shown (camera + channel); null until first load. */
+    private val _currentEntry = MutableStateFlow<PagerEntry?>(null)
+    val currentEntry: StateFlow<PagerEntry?> = _currentEntry.asStateFlow()
+
+    /** Camera id shown right now (menu callbacks / nav push targets use this). */
+    val currentCameraId: String? get() = _camera.value?.id
+
+    /** 0-based channel index shown right now (recordings nav uses this). */
+    val currentChannelIndex: Int get() = activeChannelIndex
+
+    /**
+     * Loads another pager entry (swipe in the live screen). No-op when the
+     * entry is already shown, so re-composition never re-acquires the session.
+     */
+    @UnstableApi
+    fun loadCamera(entry: PagerEntry) {
+        val current = _currentEntry.value
+        if (current?.camera?.id == entry.camera.id && current.channelIndex == entry.channelIndex) return
+        load(entry.camera.id, entry.channelIndex)
+        _currentEntry.value = entry
+    }
 
     private var sessionManager: CameraSessionManager? = null
     private var ptzController: PtzController? = null
@@ -478,6 +506,10 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     @UnstableApi
     fun enterFocus(cameraId: String, channelIndex: Int = 0) {
         inFocus = true
+        // Returning from a Live-family sub-screen (Diagnostics etc.): the camera
+        // is already loaded (possibly swiped to another one) — keep it, never
+        // reset back to the nav stack's original camera.
+        if (_camera.value?.id == cameraId) return
         load(cameraId, channelIndex)
     }
 
@@ -932,3 +964,27 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
     }
 }
+
+/**
+ * One swipe page inside the live screen: a camera (or, for a multi-channel
+ * NVR/PVR, one of its channels). [channelIndex] is the 0-based page within the
+ * device, so the effective RTSP channel is descriptor.channel + channelIndex + 1.
+ */
+data class PagerEntry(val camera: CameraDescriptor, val channelIndex: Int) {
+    val isMultiChannel: Boolean get() = camera.channelCount > 1
+
+    /** Page title: the device name, suffixed CHn when it has several channels. */
+    val label: String
+        get() = if (isMultiChannel) {
+            "${camera.displayName} CH${camera.channel + channelIndex + 1}"
+        } else {
+            camera.displayName
+        }
+
+    /** 1-based RTSP channel this page streams (DVRIP convention). */
+    val rtspChannel: Int get() = camera.channel + channelIndex + 1
+}
+
+/** Pure page builder: cameras x their channels, in saved order. */
+fun buildPagerEntries(cameras: List<CameraDescriptor>): List<PagerEntry> =
+    cameras.flatMap { cam -> (0 until cam.channelCount.coerceAtLeast(1)).map { PagerEntry(cam, it) } }

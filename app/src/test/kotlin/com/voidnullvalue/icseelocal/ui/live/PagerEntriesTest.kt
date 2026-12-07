@@ -1,4 +1,4 @@
-package com.voidnullvalue.icseelocal.ui.pager
+package com.voidnullvalue.icseelocal.ui.live
 
 import com.voidnullvalue.icseelocal.model.CameraDescriptor
 import org.junit.Assert.assertEquals
