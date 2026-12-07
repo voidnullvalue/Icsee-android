@@ -71,6 +71,7 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         const val MSG_INFO_GET_RESPONSE = 1021
         const val MSG_CONFIG_GET = 1042
         const val MSG_CONFIG_GET_RESPONSE = 1043
+        const val MSG_OP_TIME_SETTING = 1450
         const val MSG_GET_RANDOM_USER = 1660
     }
 
@@ -196,8 +197,43 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         }
     }
 
-    /** One CONFIG_GET round-trip; returns the response payload text or null. */
-    private fun configGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
+    /**
+     * Sets the device clock to the phone's current local time (`OPTimeSetting`,
+     * msg 1450, standalone connection). Returns the time string that was set,
+     * or null on login/command failure. Deliberately explicit-only: callers
+     * must never run this automatically (overwriting an NTP-managed NVR clock
+     * is a user-visible surprise).
+     */
+    suspend fun setDeviceTime(username: String, password: String): String? = withContext(Dispatchers.IO) {
+        try {
+            val socket = Socket(host, port)
+            socket.soTimeout = 8000
+            try {
+                val sessionIdStr = login(socket, username, password)
+                    ?: return@withContext null
+                val sid = sessionIdStr.removePrefix("0x").toLong(16).toInt()
+                val now = java.text.SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss", java.util.Locale.US,
+                ).format(java.util.Date())
+                val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"$sessionIdStr\"}"
+                socket.getOutputStream().write(
+                    encodeFrame(sid, 1, MSG_OP_TIME_SETTING, json.toByteArray() + byteArrayOf(0x0a, 0x00)),
+                )
+                socket.getOutputStream().flush()
+                val frame = decodeFrame(socket) ?: return@withContext null
+                val ret = JSONObject(frame.payload).optInt("Ret", -1)
+                if (ret == 100) now else null
+            } finally {
+                socket.close()
+                delay(500)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception setting device time: ${e.message}", e)
+            null
+        }
+    }
+
+    /** One CONFIG_GET round-trip; returns the response payload text or null. */    private fun configGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
         val queryJson = JSONObject().apply {
             put("Name", name)
             put("SessionID", sessionIdStr)

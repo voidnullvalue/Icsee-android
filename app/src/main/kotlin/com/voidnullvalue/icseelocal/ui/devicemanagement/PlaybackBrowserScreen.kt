@@ -106,9 +106,6 @@ fun PlaybackBrowserScreen(
                 Button(onClick = { viewModel.loadAllRecordings() }, enabled = !state.recordingsQuerying) {
                     Text(if (state.recordingsQuerying) "Loading…" else "Refresh")
                 }
-                OutlinedButton(onClick = { viewModel.setCameraClock() }, enabled = !state.busy) {
-                    Text("Set clock")
-                }
             }
             state.deviceTime?.let {
                 Text(
