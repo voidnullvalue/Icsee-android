@@ -76,8 +76,16 @@ class DvripConfigChannel(
             coroutineScope {
                 // Subscribe before sending -- avoids the race where the response
                 // arrives before we start collecting (see DvripLoginNegotiator).
+                // Matching by response message id alone is not enough: several
+                // configs share one response id (SystemInfo and StorageInfo both
+                // answer on 1021), so two overlapping poll cycles can receive
+                // each other's replies. The response envelope always carries the
+                // config name -- match on it too.
                 val responseDeferred = async(start = CoroutineStart.UNDISPATCHED) {
-                    transport.incomingFrames.filter { it.header.messageId == responseMessageId }.first()
+                    transport.incomingFrames
+                        .filter { it.header.messageId == responseMessageId }
+                        .filter { frame -> String(frame.payload, Charsets.US_ASCII).contains(name) }
+                        .first()
                 }
                 commandChannel.sendJson(requestMessageId, buildEnvelope(name, value))
                 responseDeferred.await()
