@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -293,6 +294,8 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 _state.value = _state.value.copy(connectionState = connState)
                 if (connState is ConnectionState.Authenticated) {
                     configChannel = DvripConfigChannel(manager.controlTransport!!, manager.commandChannel!!, connState.sessionId, getApplication())
+                    // Show the camera time immediately, before any recordings UI.
+                    refreshTime()
                     refreshAll()
                     // Recordings are keyed by the CAMERA's clock, and NVRs boot
                     // with a stale/unsynced clock -- sync it to the phone once
@@ -708,14 +711,39 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * merge. Live-confirmed 2026-07-09.
      */
     fun loadAllRecordings() {
-        val manager = sessionManager ?: return
-        val transport = manager.controlTransport ?: return
-        val channel = manager.commandChannel ?: return
-        val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId ?: return
-        val ch = focusedChannel
         viewModelScope.launch {
             _state.value = _state.value.copy(recordingsQuerying = true, recordings = null, errorMessage = null)
             runCatching {
+                // Cold open (recordings straight from the swipe pager): the
+                // DVRIP session may still be connecting. Wait for it instead of
+                // silently returning -- otherwise the list stays empty until
+                // the user presses Refresh manually.
+                val deadline = System.currentTimeMillis() + 15_000
+                val manager = run {
+                    var m = sessionManager
+                    while ((m == null || m.state.value !is ConnectionState.Authenticated) &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        delay(250)
+                        m = sessionManager
+                    }
+                    m
+                } ?: run {
+                    _state.value = _state.value.copy(recordingsQuerying = false, errorMessage = "Couldn't reach camera.")
+                    return@launch
+                }
+                val transport = manager.controlTransport ?: return@launch
+                val channel = manager.commandChannel ?: return@launch
+                val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId
+                    ?: run {
+                        _state.value = _state.value.copy(recordingsQuerying = false, errorMessage = "Couldn't reach camera.")
+                        return@launch
+                    }
+                val ch = focusedChannel
+                // The day list is computed from the CAMERA's dates: sync the
+                // camera clock first (one shot per session, quiet on failure),
+                // otherwise a freshly-booted NVR lists days from its stale clock.
+                syncClockOnce(sid)
                 val storageJson = "{\"Name\":\"StorageInfo\",\"StorageInfo\":{},\"SessionID\":\"0x%08x\"}".format(sid.toLong())
                 val storageText = sendAndAwait(transport, channel, DvripMessageIds.INFO_GET, DvripMessageIds.INFO_GET_RESPONSE, storageJson)
                 val storageDays = recordedDays(storageText)
@@ -892,20 +920,28 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * No busy flag -- it must not flicker the recordings UI on open.
      */
     private fun autoSyncClock(sid: UInt) {
+        viewModelScope.launch { syncClockOnce(sid) }
+    }
+
+    /**
+     * One OPTimeSetting sync per session, suspending until the camera answers.
+     * Callers that need a fresh camera clock BEFORE a query (the recordings
+     * day list is computed from the camera's dates) await it inline; failures
+     * are swallowed -- a wrong clock must not break the recordings load.
+     */
+    private suspend fun syncClockOnce(sid: UInt) {
         if (clockSyncedSessionId == sid) return
         clockSyncedSessionId = sid
         val manager = sessionManager ?: return
         val transport = manager.controlTransport ?: return
         val channel = manager.commandChannel ?: return
-        viewModelScope.launch {
-            runCatching {
-                val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-                val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"0x%08x\"}".format(sid.toLong())
-                sendAndAwait(transport, channel, DvripMessageIds.MACHINE_CONTROL, DvripMessageIds.MACHINE_CONTROL + 1, json, timeoutMillis = 3000)
-            }
-            // Reflect the (possibly corrected) camera time in the UI.
-            refreshTime()
+        runCatching {
+            val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"0x%08x\"}".format(sid.toLong())
+            sendAndAwait(transport, channel, DvripMessageIds.MACHINE_CONTROL, DvripMessageIds.MACHINE_CONTROL + 1, json, timeoutMillis = 3000)
         }
+        // Reflect the (possibly corrected) camera time in the UI.
+        refreshTime()
     }
 
     private fun parseRecordings(responseText: String): List<RecordedFile> {
