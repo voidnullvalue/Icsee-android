@@ -152,10 +152,13 @@ internal fun List<StoredCamera>.deduplicateByIdKeepingNewest(): List<StoredCamer
  * One-time migration from the per-channel-descriptor model: an entry with id
  * "X#chN" was a synthetic per-channel child of camera "X" (saved by builds
  * that expanded multi-channel registrators into one descriptor per channel).
- * Fold each child back into its parent (raising the parent's channelCount to
- * cover it) and drop the children -- the pager now expands channels itself.
- * Children with no surviving parent are dropped; a malformed suffix counts as
- * no channel info and is dropped with its data unrecoverable anyway.
+ * Children of a surviving parent fold into it: the parent's channelCount is
+ * raised to cover the child, and the child's credentials are inherited when
+ * the parent has none of its own (children were normally saved with the same
+ * credentials, but a user may have re-saved either entry separately).
+ * Children whose parent no longer exists are PRESERVED as standalone entries
+ * -- they are real cameras the user configured, possibly with credentials
+ * that exist nowhere else. Nothing is silently discarded here.
  */
 internal fun List<StoredCamera>.mergeChannelChildren(): List<StoredCamera> {
     val children = filter { it.id.contains("#ch") }
@@ -172,10 +175,26 @@ internal fun List<StoredCamera>.mergeChannelChildren(): List<StoredCamera> {
         // child n (1-based channel index n) means the parent covers n channels;
         // only a channelCount increase is ever applied.
         if (n > parent.channelCount) {
-            acc + (parentId to parent.copy(channelCount = n))
+            // Inherit the child's credentials when the parent has none.
+            val mergedParent = parent.copy(
+                channelCount = n,
+                credentialIvBase64 = parent.credentialIvBase64 ?: child.credentialIvBase64,
+                credentialCiphertextBase64 = parent.credentialCiphertextBase64 ?: child.credentialCiphertextBase64,
+            )
+            acc + (parentId to mergedParent)
         } else {
             acc
         }
     }
-    return filter { !it.id.contains("#ch") }.map { raised[it.id] ?: it }
+    return mapNotNull { stored ->
+        when {
+            !stored.id.contains("#ch") -> raised[stored.id] ?: stored
+            // Folded into a surviving parent: the child disappears, but its
+            // credentials were inherited above.
+            raised.containsKey(stored.id.substringBeforeLast("#ch")) -> null
+            // Orphan (parent was never saved or was deleted): keep as a
+            // standalone entry rather than silently discarding it.
+            else -> stored
+        }
+    }
 }

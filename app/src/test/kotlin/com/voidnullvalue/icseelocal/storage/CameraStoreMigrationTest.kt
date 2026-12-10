@@ -57,9 +57,35 @@ class CameraStoreMigrationTest {
     }
 
     @Test
-    fun `orphan children without a parent are dropped`() {
+    fun `orphan children without a parent are preserved as standalone entries`() {
+        // The parent entry was never saved (or deleted) -- the children are
+        // real configured cameras and must not be silently discarded.
         val merged = listOf(camera("nvr#ch2"), camera("nvr#ch3")).mergeChannelChildren()
-        assertTrue(merged.isEmpty())
+        assertEquals(2, merged.size)
+        assertEquals(listOf("nvr#ch2", "nvr#ch3"), merged.map { it.id })
+    }
+
+    @Test
+    fun `child credentials are inherited when the parent has none`() {
+        val child = camera("nvr#ch2", channel = 1).copy(
+            credentialIvBase64 = "iv",
+            credentialCiphertextBase64 = "ct",
+        )
+        val merged = listOf(camera("nvr"), child).mergeChannelChildren()
+        assertEquals(1, merged.size)
+        assertEquals("iv", merged[0].credentialIvBase64)
+        assertEquals("ct", merged[0].credentialCiphertextBase64)
+    }
+
+    @Test
+    fun `parent credentials are never overwritten by children`() {
+        val child = camera("nvr#ch2", channel = 1).copy(
+            credentialIvBase64 = "child-iv",
+            credentialCiphertextBase64 = "child-ct",
+        )
+        val merged = listOf(camera("nvr").copy(credentialIvBase64 = "p-iv", credentialCiphertextBase64 = "p-ct"), child).mergeChannelChildren()
+        assertEquals("p-iv", merged[0].credentialIvBase64)
+        assertEquals("p-ct", merged[0].credentialCiphertextBase64)
     }
 
     @Test
