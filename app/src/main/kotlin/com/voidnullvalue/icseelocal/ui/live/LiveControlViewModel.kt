@@ -129,6 +129,10 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     /** Channel override from the swipe pager (0 = the descriptor's own channel). */
     private var activeChannelIndex = 0
 
+    /** In-flight camera load; cancelled and superseded on every new load. */
+    private var loadJob: Job? = null
+    private val loadGeneration = java.util.concurrent.atomic.AtomicInteger()
+
     // The camera we currently hold a registry acquire for (null = not holding).
     // Makes releaseSession idempotent so leaveFocus and onStop can't double-release.
     private var held: CameraDescriptor? = null
@@ -534,13 +538,21 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         // Channel override for multi-channel devices: every `found.channel`
         // below is offset by it (0 for ordinary cameras).
         activeChannelIndex = channelIndex
-        viewModelScope.launch {
+        // Rapid swiping fires overlapping loads; a superseded load must never
+        // touch the session (its releaseSession would tear down the newer
+        // camera's stream). Cancel the previous load and bail out of stale
+        // generations at every suspension point.
+        val gen = loadGeneration.incrementAndGet()
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             try {
                 val found = store.cameras.first().firstOrNull { it.id == cameraId } ?: return@launch
+                if (loadGeneration.get() != gen) return@launch
 
                 // Drop any session/overlays from a previously-shown camera before
                 // acquiring the new one (e.g. the user opened a different camera).
                 releaseSession()
+                if (loadGeneration.get() != gen) return@launch
 
                 _camera.value = found
                 _presetThumbPaths.value = presetThumbs.forCamera(found.id)
@@ -551,6 +563,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
                     // (user can re-test to verify actual credentials work)
                     CameraCredentials("", "")
                 }
+                if (loadGeneration.get() != gen) return@launch
 
                 // RTSP is independent of the DVRIP session (confirmed live: no DVRIP
                 // login needed for RTSP at all), so start it immediately rather than
