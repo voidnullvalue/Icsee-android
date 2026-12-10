@@ -1154,6 +1154,9 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     _state.value = _state.value.copy(playBuffering = false, playError = "No recordings in $startTime–$endTime on $date.")
                     return@launch
                 }
+                val videoOnly = clips.any {
+                    RecordedClipExporter.dropsAudio(it.beginTime, it.endTime, RecordedClipExporter.parseFileLengthKb(it.sizeText))
+                }
                 val finalFile = withContext(Dispatchers.IO) {
                     sdDownloadMutex.withLock {
                         val app = getApplication<Application>()
@@ -1170,6 +1173,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     playUri = android.net.Uri.fromFile(finalFile).toString(),
                     playBuffering = false,
                     playError = null,
+                    playTitle = "$date $startTime–$endTime" + if (videoOnly) " (video only)" else "",
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1211,6 +1215,9 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     _state.value = _state.value.copy(downloadingClip = null, errorMessage = "No recordings in that range.")
                     return@launch
                 }
+                val videoOnly = clips.any {
+                    RecordedClipExporter.dropsAudio(it.beginTime, it.endTime, RecordedClipExporter.parseFileLengthKb(it.sizeText))
+                }
                 val result = withContext(Dispatchers.IO) {
                     sdDownloadMutex.withLock {
                         val app = getApplication<Application>()
@@ -1229,7 +1236,8 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 when (result) {
                     is SavedVideo.Success -> _state.value = _state.value.copy(
                         savedVideoUri = result.uri, savedVideoLabel = result.label,
-                        statusMessage = "Saved ${date} ${startTime}–${endTime}",
+                        statusMessage = "Saved ${date} ${startTime}–${endTime}" +
+                            if (videoOnly) " (video only — audio is not included in long exports)" else "",
                     )
                     is SavedVideo.Failure -> _state.value = _state.value.copy(errorMessage = result.reason)
                 }
