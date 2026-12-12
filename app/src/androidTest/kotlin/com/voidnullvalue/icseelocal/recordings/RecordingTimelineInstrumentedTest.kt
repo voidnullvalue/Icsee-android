@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.concurrent.atomic.AtomicReference
@@ -25,22 +26,35 @@ class RecordingTimelineInstrumentedTest {
         timeline.performTouchInput { click(Offset(width * .75f, height * .5f)) }
         compose.waitForIdle()
         val tapped = checkNotNull(selected.get())
-        assertTrue(tapped.hour in 17..18)
+        assertNear(day.atTime(18, 0), tapped)
         selected.set(null)
-        timeline.performTouchInput { swipeLeft() }
+        timeline.performTouchInput {
+            swipe(
+                start = Offset(width * .75f, height * .5f),
+                end = Offset(width * .125f, height * .5f),
+                durationMillis = 400,
+            )
+        }
         compose.waitForIdle()
         val dragged = checkNotNull(selected.get())
-        assertTrue(dragged.hour in 1..5)
+        assertNear(day.atTime(3, 0), dragged)
         assertNotEquals(tapped, dragged)
         assertNotEquals(day.atStartOfDay(), dragged)
     }
+    private fun assertNear(expected: LocalDateTime, actual: LocalDateTime) {
+        // Allow touch-coordinate quantization, not a different recording hour.
+        assertTrue(
+            "Expected $expected within 3 minutes, got $actual",
+            Duration.between(expected, actual).abs() <= Duration.ofMinutes(3),
+        )
+    }
+
     @Test fun zoomChangesTheTimeAddressedAtTheSameScreenLocation() {
         display()
         compose.onNodeWithText("Zoom +").performClick()
         compose.onNodeWithContentDescription("Recording timeline").performTouchInput { click(Offset(width * .75f, height * .5f)) }
         compose.waitForIdle()
         val target = checkNotNull(selected.get())
-        assertEquals(13, target.hour)
-        assertTrue(target.minute in 29..30)
+        assertNear(day.atTime(13, 30), target)
     }
 }
