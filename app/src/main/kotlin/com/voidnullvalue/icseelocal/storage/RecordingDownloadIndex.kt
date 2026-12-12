@@ -23,6 +23,9 @@ data class DownloadedClipRecord(
     val uri: String = "",
     val thumbPath: String? = null,
     val savedAtMs: Long = System.currentTimeMillis(),
+    /** Null marks an ambiguous legacy record; never attach it to an NVR channel. */
+    val channelIndex: Int? = null,
+    val endTime: String? = null,
 )
 
 /**
@@ -47,7 +50,7 @@ class RecordingDownloadIndex(private val context: Context) {
                 json.decodeFromString<List<DownloadedClipRecord>>(prefs[key] ?: "[]")
             }.getOrDefault(emptyList())
             val existing = current.firstOrNull {
-                it.cameraId == record.cameraId && it.fileName == record.fileName && it.beginTime == record.beginTime
+                it.cameraId == record.cameraId && it.channelIndex == record.channelIndex && it.endTime == record.endTime && it.fileName == record.fileName && it.beginTime == record.beginTime
             }
             val merged = DownloadedClipRecord(
                 cameraId = record.cameraId,
@@ -56,23 +59,31 @@ class RecordingDownloadIndex(private val context: Context) {
                 uri = record.uri.ifBlank { existing?.uri.orEmpty() },
                 thumbPath = record.thumbPath ?: existing?.thumbPath,
                 savedAtMs = record.savedAtMs,
+                channelIndex = record.channelIndex, endTime = record.endTime,
             )
             val updated = current.filterNot {
-                it.cameraId == record.cameraId && it.fileName == record.fileName && it.beginTime == record.beginTime
+                it.cameraId == record.cameraId && it.channelIndex == record.channelIndex && it.endTime == record.endTime && it.fileName == record.fileName && it.beginTime == record.beginTime
             } + merged
             prefs[key] = json.encodeToString(updated)
         }
     }
 
-    suspend fun find(cameraId: String, fileName: String, beginTime: String): DownloadedClipRecord? =
-        all().firstOrNull {
-            it.cameraId == cameraId && it.fileName == fileName && it.beginTime == beginTime
-        }
-
-    fun thumbFile(cameraId: String, beginTime: String): File {
-        val safe = beginTime.replace(Regex("[^0-9]"), "")
-        return File(thumbDir(), "${cameraId}_$safe.jpg")
+    suspend fun find(identity: com.voidnullvalue.icseelocal.recordings.RecordingIdentity): DownloadedClipRecord? {
+        val record = all().firstOrNull {
+            it.cameraId == identity.cameraId && it.channelIndex == identity.channel &&
+                it.fileName == identity.fileName && it.beginTime == identity.begin.format(com.voidnullvalue.icseelocal.recordings.CAMERA_TIME) &&
+                it.endTime == identity.end.format(com.voidnullvalue.icseelocal.recordings.CAMERA_TIME)
+        } ?: return null
+        val validUri = record.uri.takeIf { uri ->
+            uri.isNotBlank() && runCatching {
+                context.contentResolver.openAssetFileDescriptor(android.net.Uri.parse(uri), "r")?.use { true } ?: false
+            }.getOrDefault(false)
+        }.orEmpty()
+        return record.copy(uri = validUri, thumbPath = record.thumbPath?.takeIf { File(it).isFile })
     }
 
-    fun thumbDir(): File = File(context.filesDir, "recording_thumbs").also { it.mkdirs() }
+    fun thumbFile(identity: com.voidnullvalue.icseelocal.recordings.RecordingIdentity): File =
+        File(thumbDir(), identity.cacheKey + ".jpg")
+
+    fun thumbDir(): File = File(context.cacheDir, "recording_thumbs_v2").also { it.mkdirs() }
 }
