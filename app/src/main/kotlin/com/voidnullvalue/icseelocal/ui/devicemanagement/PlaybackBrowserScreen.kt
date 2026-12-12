@@ -88,9 +88,12 @@ fun PlaybackBrowserScreen(
 ) {
     val state by viewModel.state.collectAsState()
 
-    LaunchedEffect(Unit) {
-        viewModel.refreshTime()
-        viewModel.loadAllRecordings()
+    LaunchedEffect(state.connectionState) {
+        if (state.connectionState is com.voidnullvalue.icseelocal.model.ConnectionState.Authenticated &&
+            state.recordings == null && !state.recordingsQuerying) {
+            viewModel.refreshTime()
+            viewModel.loadAllRecordings()
+        }
     }
 
     val all = state.recordings.orEmpty()

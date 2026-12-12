@@ -187,6 +187,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     private var stateJob: Job? = null
     private var loadJob: Job? = null
     private var recordingsJob: Job? = null
+    private var downloadJob: Job? = null
     private var requestedCameraId: String? = null
     private var requestedChannelIndex = 0
     private var focusGeneration = 0
@@ -194,6 +195,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         focusGeneration++
         loadJob?.cancel()
         recordingsJob?.cancel()
+        downloadJob?.cancel()
         thumbPrefetchJob?.cancel()
         streamPlayJob?.cancel()
     }
@@ -917,10 +919,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         return arr.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
             fun s(k: String) = o[k]?.jsonPrimitive?.content ?: ""
-            android.util.Log.d(
-                "ClipExport",
-                "OPFileQuery: FileName=${s("FileName")} BeginTime=${s("BeginTime")} FileLength=${s("FileLength")} raw=${o["FileLength"]}",
-            )
+
             RecordedFile(
                 beginTime = s("BeginTime"),
                 endTime = s("EndTime"),
@@ -1227,7 +1226,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
             downloadingClip = "range", downloadProgressBytes = 0,
             errorMessage = null, statusMessage = null, savedVideoUri = null, savedVideoLabel = null,
         )
-        viewModelScope.launch {
+        downloadJob = viewModelScope.launch {
             try {
                 val ready = ensurePlaybackSession()
                 if (ready == null) {
@@ -1291,7 +1290,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
             h265
         }
         return clips.filter { clip ->
-            clip.endTime >= begin && clip.beginTime <= end
+            clip.endTime > begin && clip.beginTime < end
         }.sortedBy { it.beginTime }
     }
 
@@ -1408,13 +1407,13 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         }
         if (clip.fileName.isBlank()) return
         val cameraId = camera?.id ?: return
-        if (_state.value.playBuffering) {
-            _state.value = _state.value.copy(errorMessage = "Stop playback first, then download.")
+        if (_state.value.playBuffering || _state.value.downloadingClip != null) {
+            _state.value = _state.value.copy(errorMessage = "Another operation is in progress.")
             return
         }
         thumbPrefetchJob?.cancel()
         streamPlayJob?.cancel()
-        viewModelScope.launch {
+        downloadJob = viewModelScope.launch {
             _state.value = _state.value.copy(
                 downloadingClip = clip.fileName, downloadProgressBytes = 0,
                 errorMessage = null, statusMessage = null, savedVideoUri = null, savedVideoLabel = null,
@@ -1482,6 +1481,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     is SavedVideo.Failure -> _state.value = _state.value.copy(errorMessage = saved.reason)
                 }
             }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
                 _state.value = _state.value.copy(errorMessage = it.message ?: "Download failed")
             }
             _state.value = _state.value.copy(downloadingClip = null)

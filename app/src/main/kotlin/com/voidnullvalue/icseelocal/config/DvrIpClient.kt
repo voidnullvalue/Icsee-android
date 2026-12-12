@@ -38,7 +38,7 @@ fun parseChannelCount(jsonText: String): Int? {
         json.entries.asSequence()
             .filter { it.key !in reserved }
             .mapNotNull { (_, value) ->
-                (value as? JsonArray)?.takeIf { it.isNotEmpty() }?.size
+                (value as? JsonArray)?.takeIf { it.size in 1..64 }?.size
             }
             .firstOrNull()
     }.getOrNull()
@@ -58,7 +58,10 @@ fun parseChannelCountFromSystemInfo(jsonText: String): Int? {
             ?: return@runCatching null
         fun intField(name: String): Int =
             (info[name] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
-        (intField("VideoInChannel") + intField("DigChannel")).takeIf { it > 0 }
+        val analog = intField("VideoInChannel")
+        val digital = intField("DigChannel")
+        if (analog !in 0..64 || digital !in 0..64) return@runCatching null
+        (analog + digital).takeIf { it in 1..64 }
     }.getOrNull()
 }
 

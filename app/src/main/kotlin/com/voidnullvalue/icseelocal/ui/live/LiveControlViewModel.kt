@@ -1008,4 +1008,4 @@ data class PagerEntry(val camera: CameraDescriptor, val channelIndex: Int) {
 
 /** Pure page builder: cameras x their channels, in saved order. */
 fun buildPagerEntries(cameras: List<CameraDescriptor>): List<PagerEntry> =
-    cameras.flatMap { cam -> (0 until cam.channelCount.coerceAtLeast(1)).map { PagerEntry(cam, it) } }
+    cameras.flatMap { cam -> (0 until cam.channelCount.coerceIn(1, 64)).map { PagerEntry(cam, it) } }

@@ -227,6 +227,7 @@ fun LiveControlScreen(
     val entries = remember(cameras) { buildPagerEntries(cameras) }
     val pagerState = rememberPagerState(initialPage = 0) { entries.size }
     val settledPage = pagerState.settledPage
+    var pagerInitialized by remember(cameraId, channelIndex) { mutableStateOf(false) }
     // Initialize the pager from navigation before observing page changes.
     // A retained ViewModel from a different screen is not a selection.
     LaunchedEffect(cameraId, channelIndex, entries) {
@@ -235,8 +236,9 @@ fun LiveControlScreen(
         val start = entries.indexOfFirst { it.camera.id == cameraId && it.channelIndex == channelIndex }
         if (start < 0) return@LaunchedEffect
         val current = entries.indexOfFirst { selected != null && it.camera.id == selected.camera.id && it.channelIndex == selected.channelIndex }
-        val initial = if (pagerState.currentPage == current && current >= 0) current else start
+        val initial = if (pagerInitialized && current >= 0) current else start
         pagerState.scrollToPage(initial)
+        pagerInitialized = true
         snapshotFlow { pagerState.settledPage }.collect { page ->
             entries.getOrNull(page)?.let(viewModel::loadCamera)
         }
@@ -269,12 +271,7 @@ fun LiveControlScreen(
             viewModel.clearStatusToast()
         }
     }
-    LaunchedEffect(bottomTab, state) {
-        if (bottomTab == LiveBottomTab.Recordings && state is ConnectionState.Authenticated) {
-            if (dmState.recordings == null && !dmState.recordingsQuerying) {
-                deviceManagementViewModel.loadAllRecordings()
-            }
-        }
+    LaunchedEffect(bottomTab) {
         if (bottomTab == LiveBottomTab.Saved) {
             localMedia = withContext(Dispatchers.IO) {
                 com.voidnullvalue.icseelocal.storage.LocalMediaLibrary.listAll(context)
@@ -283,10 +280,11 @@ fun LiveControlScreen(
     }
     // Swiping to another camera/channel must also retarget the device-
     // management session (recordings tab + full recordings browser).
-    LaunchedEffect(currentEntry, bottomTab) {
+    LaunchedEffect(currentEntry?.camera?.id, currentEntry?.channelIndex, bottomTab) {
         val entry = currentEntry ?: return@LaunchedEffect
         if (bottomTab == LiveBottomTab.Recordings) {
             deviceManagementViewModel.enterFocus(entry.camera.id, entry.channelIndex)
+            deviceManagementViewModel.loadAllRecordings()
         }
     }
     LaunchedEffect(fullscreen, fsChromeVisible) {
