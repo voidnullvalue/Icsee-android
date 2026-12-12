@@ -94,4 +94,10 @@ class SystemInfoChannelCountTest {
         assertNull(parseChannelCountFromSystemInfo("""{"Name":"SystemInfo","Ret":100}"""))
         assertNull(parseChannelCountFromSystemInfo("garbage"))
     }
+
+    @Test
+    fun `invalid or oversized SystemInfo channel counts are rejected`() {
+        assertNull(parseChannelCountFromSystemInfo("""{"SystemInfo":{"DigChannel":2147483647}}"""))
+        assertNull(parseChannelCountFromSystemInfo("""{"SystemInfo":{"DigChannel":5,"VideoInChannel":-1}}"""))
+    }
 }

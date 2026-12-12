@@ -51,4 +51,9 @@ class PagerEntriesTest {
         val entries = buildPagerEntries(listOf(camera("cam", channelCount = 0)))
         assertEquals(1, entries.size)
     }
+
+    @Test
+    fun `oversized stored channel count is bounded`() {
+        assertEquals(64, buildPagerEntries(listOf(camera("bad", channelCount = Int.MAX_VALUE))).size)
+    }
 }
