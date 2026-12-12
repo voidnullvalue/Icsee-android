@@ -43,11 +43,13 @@ class RecordingPlaybackController(
     var transport: RecordingTransport = RecordingTransport.NATIVE
         private set
 
-    var speed = 1f
-        private set
+    private val _settings = MutableStateFlow(RecordingPlaybackSettings())
+    val settings = _settings.asStateFlow()
+    val speed
+        get() = _settings.value.speed
 
-    var volume = 1f
-        private set
+    val volume
+        get() = _settings.value.volume
 
     fun catalog(value: RecordingTimeline, complete: Boolean = true) {
         val pending = _state.value.requested
@@ -105,7 +107,10 @@ class RecordingPlaybackController(
                 _state.value.copy(
                     phase = PlaybackPhase.NoFootage,
                     actual = null,
-                    error = if (catalogComplete) "No footage at selected time" else "No known footage in this partial catalog; refresh or choose another date",
+                    error =
+                        if (catalogComplete) "No footage at selected time"
+                        else
+                            "No known footage in this partial catalog; refresh or choose another date",
                 )
             return
         }
@@ -135,6 +140,9 @@ class RecordingPlaybackController(
                 session = owned
                 val began = initiatedAt
                 var rendered = false
+                var terminal = false
+                var lastRenderedAt = began
+                var lastRenderedCount = -1L
                 val receivedBytes = java.util.concurrent.atomic.AtomicLong()
                 val receivedPictures = java.util.concurrent.atomic.AtomicLong()
                 val firstPosition = java.util.concurrent.atomic.AtomicReference<MediaPosition?>()
@@ -164,12 +172,13 @@ class RecordingPlaybackController(
                 _audio.value = "Audio: detecting"
                 engine.volume = volume
                 engine.setPlaybackSpeed(speed)
-                fun current() = token == generation && _player.value === engine
+                fun current() = token == generation && _player.value === engine && !terminal
                 engine.addListener(
                     object : Player.Listener {
                         override fun onRenderedFirstFrame() {
                             if (!current() || rendered) return
                             rendered = true
+                            lastRenderedAt = SystemClock.elapsedRealtime()
                             _state.value =
                                 _state.value.copy(
                                     phase = PlaybackPhase.Playing,
@@ -187,7 +196,12 @@ class RecordingPlaybackController(
                                 Player.STATE_ENDED -> {
                                     val gap = gapTarget.get()
                                     if (gap != null) {
-                                        _state.value = _state.value.copy(phase = PlaybackPhase.NoFootage, nextAvailable = gap, error = "No footage until ${gap.wireTime()}")
+                                        _state.value =
+                                            _state.value.copy(
+                                                phase = PlaybackPhase.NoFootage,
+                                                nextAvailable = gap,
+                                                error = "No footage until ${gap.wireTime()}",
+                                            )
                                         return
                                     }
                                     val next = timeline.next(segment.identity.end.minusNanos(1))
@@ -220,6 +234,7 @@ class RecordingPlaybackController(
                                     }
                                 }
                             } else {
+                                terminal = true
                                 owned.close()
                                 decoderErrors++
                                 _state.value =
@@ -236,25 +251,31 @@ class RecordingPlaybackController(
                     }
                 )
                 // IO producers update bounded snapshots, never enqueue one Main job per packet.
-                val source = recordingMediaSource(
-                    scope,
-                    owned,
-                    onBytes = receivedBytes::set,
-                    onPosition = { position ->
-                        firstPosition.compareAndSet(null, position)
-                        latestPosition.set(position)
-                        receivedPictures.incrementAndGet()
-                    },
-                    onAudio = audioLabel::set,
-                    onGap = gapTarget::set,
-                )
+                val source =
+                    recordingMediaSource(
+                        scope,
+                        owned,
+                        onBytes = receivedBytes::set,
+                        onPosition = { position ->
+                            firstPosition.compareAndSet(null, position)
+                            latestPosition.set(position)
+                            receivedPictures.incrementAndGet()
+                        },
+                        onAudio = audioLabel::set,
+                        onGap = gapTarget::set,
+                    )
                 engine.setMediaSource(source)
                 engine.prepare()
                 engine.playWhenReady = true
                 while (current()) {
                     delay(100)
-                    if (_state.value.phase == PlaybackPhase.Error) break
+                    if (
+                        _state.value.phase in
+                            setOf(PlaybackPhase.Error, PlaybackPhase.Ended, PlaybackPhase.NoFootage)
+                    )
+                        break
                     if (!rendered && SystemClock.elapsedRealtime() - began > 10000) {
+                        terminal = true
                         owned.close()
                         engine.stop()
                         _state.value =
@@ -275,13 +296,31 @@ class RecordingPlaybackController(
                             renderedFrames = counters?.renderedOutputBufferCount?.toLong() ?: 0,
                             receivedPictures = receivedPictures.get(),
                             bytes = receivedBytes.get(),
-                            confidence = latestPosition.get()?.confidence ?: TimingConfidence.APPROXIMATE,
+                            confidence =
+                                latestPosition.get()?.confidence ?: TimingConfidence.APPROXIMATE,
                             codec = format?.sampleMimeType,
                             width = format?.width ?: 0,
                             height = format?.height ?: 0,
                             bufferedDurationMs = engine.totalBufferedDuration,
                             allocatorBytes = allocator.totalBytesAllocated,
                         )
+                    val now = SystemClock.elapsedRealtime()
+                    val renderedCount = counters?.renderedOutputBufferCount?.toLong() ?: 0L
+                    if (renderedCount != lastRenderedCount) {
+                        lastRenderedCount = renderedCount
+                        lastRenderedAt = now
+                    }
+                    if (rendered && now - lastRenderedAt > 10000) {
+                        terminal = true
+                        owned.close()
+                        engine.stop()
+                        _state.value =
+                            _state.value.copy(
+                                phase = PlaybackPhase.Error,
+                                error = "Recording video stopped advancing. Retry or reconnect.",
+                            )
+                        break
+                    }
                     if (rendered && engine.isPlaying) {
                         _state.value =
                             _state.value.copy(
@@ -349,7 +388,10 @@ class RecordingPlaybackController(
 
     fun nextFootage() {
         val gap = _state.value.nextAvailable
-        if (gap != null) { seek(gap, false); return }
+        if (gap != null) {
+            seek(gap, false)
+            return
+        }
         selected?.let { time -> timeline.next(time)?.let { seek(it.identity.begin, false) } }
     }
 
@@ -364,12 +406,14 @@ class RecordingPlaybackController(
     }
 
     fun setSpeed(value: Float) {
-        speed = value.coerceIn(.25f, 4f)
+        require(value.isFinite())
+        _settings.update { it.copy(speed = value.coerceIn(.25f, 4f)) }
         _player.value?.setPlaybackSpeed(speed)
     }
 
     fun setVolume(value: Float) {
-        volume = value.coerceIn(0f, 1f)
+        require(value.isFinite())
+        _settings.update { it.copy(volume = value.coerceIn(0f, 1f)) }
         _player.value?.volume = volume
     }
 

@@ -103,6 +103,7 @@ internal class XmRecordingExtractor(
     private var last: MediaPosition? = null
     private var audioSamples = 0L
     private var lastVideoEndUs = 0L
+    private var lastVideoEndTime: java.time.LocalDateTime? = null
     private var audioSeen = false
     private var tracksEnded = false
     private var videoReady = false
@@ -200,7 +201,7 @@ internal class XmRecordingExtractor(
                     }
                     first = position
                 }
-                val relative = Duration.between(first!!.time, position.time).toNanos() / 1000
+                val relative = position.presentationUs - first!!.presentationUs
                 last = position.copy(presentationUs = relative)
                 if (sample.configurationChanged || !videoReady) {
                     val dimensions = validatedVideoDimensions(sample)
@@ -228,12 +229,14 @@ internal class XmRecordingExtractor(
                     null,
                 )
                 lastVideoEndUs = relative + 1_000_000L / unit.fps
+                lastVideoEndTime = position.time.plusNanos(1_000_000_000L / unit.fps)
                 onPosition(position.copy(presentationUs = relative))
                 if (!audioSeen && relative >= 1_000_000)
                     onAudio("No supported source audio detected")
                 endTracks()
             }
             is XmMediaUnit.Alaw -> {
+                mapper.audio(unit.bytes.size)
                 if (!videoReady) return
                 audioSeen = true
                 onAudio("G.711 A-law")
@@ -244,6 +247,14 @@ internal class XmRecordingExtractor(
                     bytes[i * 2 + 1] = (sample.toInt() shr 8).toByte()
                 }
                 pcm(bytes)
+            }
+            is XmMediaUnit.Metadata -> {
+                // Some files have a non-media index after their final metadata unit.
+                // Media coverage, never the metadata type itself, proves completion.
+                if (lastVideoEndTime?.let { it >= end.minusSeconds(1) } == true) {
+                    intervalEnded = true
+                    demuxer.stop()
+                }
             }
             XmMediaUnit.UnsupportedAudio -> onAudio("Video only: unsupported source audio")
         }

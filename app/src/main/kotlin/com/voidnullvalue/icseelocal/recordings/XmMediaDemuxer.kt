@@ -12,6 +12,12 @@ class XmMediaDemuxer(
         private set
 
     private var pending = ByteArray(0)
+    private var stopped = false
+
+    fun stop() {
+        stopped = true
+    }
+
     private var codec: RecordingCodec? = null
     private var lastUnit = "none"
     private var consumedBytes = 0L
@@ -22,6 +28,7 @@ class XmMediaDemuxer(
         get() = pending.size
 
     fun feed(bytes: ByteArray) {
+        if (stopped) return
         require(bytes.size <= MAX_UNIT_BYTES) { "Oversized network media payload" }
         require(pending.size.toLong() + bytes.size <= MAX_UNIT_BYTES + 65536L) {
             "Media buffer limit exceeded"
@@ -92,7 +99,8 @@ class XmMediaDemuxer(
                 else le(if (marker == 0xFC) 12 else 4)
             require(length in 1..MAX_UNIT_BYTES.toLong()) { "Invalid or oversized XM unit" }
             if (pending.size - offset < header + length) break
-            lastUnit = "marker=${marker.toString(16)}, header=$header, length=$length"
+            lastUnit =
+                "marker=${marker.toString(16)}, header=$header, length=$length, T=${u(4)}, N=${u(5)}"
             consumedBytes += header + length
             val payload = pending.copyOfRange(offset + header, offset + header + length.toInt())
             when (marker) {
@@ -127,7 +135,12 @@ class XmMediaDemuxer(
                     if (u(4) == 0x0E && u(5) == 2) emit(XmMediaUnit.Alaw(payload))
                     else emit(XmMediaUnit.UnsupportedAudio)
                 }
+                0xF9 -> emit(XmMediaUnit.Metadata(u(4), payload))
             // Metadata wrapper is intentionally not fed to a codec.
+            }
+            if (stopped) {
+                pending = ByteArray(0)
+                return
             }
             offset += header + length.toInt()
         }
@@ -173,6 +186,8 @@ sealed interface XmMediaUnit {
     ) : XmMediaUnit
 
     data class Alaw(val bytes: ByteArray) : XmMediaUnit
+
+    data class Metadata(val type: Int, val bytes: ByteArray) : XmMediaUnit
 
     data object UnsupportedAudio : XmMediaUnit
 }

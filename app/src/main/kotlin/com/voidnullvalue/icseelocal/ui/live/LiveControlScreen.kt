@@ -298,8 +298,8 @@ fun LiveControlScreen(
     }
 
     val mainActivity = activity as? MainActivity
-    DisposableEffect(rtspState.isOnAir) {
-        mainActivity?.setPipEligible(rtspState.isOnAir)
+    DisposableEffect(rtspState.isOnAir, bottomTab) {
+        mainActivity?.setPipEligible(rtspState.isOnAir && bottomTab != LiveBottomTab.Recordings)
         onDispose { mainActivity?.setPipEligible(false) }
     }
 

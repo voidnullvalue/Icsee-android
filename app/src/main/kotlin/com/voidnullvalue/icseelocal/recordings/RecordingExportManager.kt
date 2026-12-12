@@ -95,50 +95,64 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
             val muxer = IncrementalRecordingMuxer(file) { exportContext.ensureActive() }
             var bytes = 0L
             var lastPosition: MediaPosition? = null
+            var firstPresentationUs: Long? = null
             var audioEnd: LocalDateTime? = null
-            val demuxer = XmMediaDemuxer(allowLeadingPartial = true) { unit ->
-                when (unit) {
-                    is XmMediaUnit.Video -> {
-                        val position = mapper.video(unit)
-                        lastPosition = position
-                        val sample = assembler.assemble(unit)
-                        if (
-                            sample != null &&
-                                !coverage.satisfied &&
-                                coverage.accept(position, sample.key, unit.fps)
-                        ) {
-                            val origin = coverage.first!!
-                            val pts = Duration.between(origin, position.time).toNanos() / 1000
-                            muxer.video(sample, pts)
-                        }
-                    }
-                    is XmMediaUnit.Alaw -> {
-                        val first = coverage.first
-                        if (first != null) {
-                            val startOfAudio = audioEnd ?: maxOf(first, lastPosition?.time ?: first)
-                            val allowed =
-                                if (startOfAudio < end)
-                                    minOf(
-                                            unit.bytes.size.toLong(),
-                                            Duration.between(startOfAudio, end).toNanos() / 125_000,
-                                        )
-                                        .toInt()
-                                else 0
-                            if (allowed > 0) {
-                                val pts = Duration.between(first, startOfAudio).toNanos() / 1000
-                                muxer.audio(
-                                    if (allowed == unit.bytes.size) unit.bytes
-                                    else unit.bytes.copyOf(allowed),
-                                    pts,
-                                )
-                                audioEnd = startOfAudio.plusNanos(allowed * 125_000L)
+            var coveredAtMetadata = false
+            lateinit var demuxer: XmMediaDemuxer
+            demuxer =
+                XmMediaDemuxer(allowLeadingPartial = true) { unit ->
+                    when (unit) {
+                        is XmMediaUnit.Video -> {
+                            val position = mapper.video(unit)
+                            lastPosition = position
+                            val sample = assembler.assemble(unit)
+                            if (
+                                sample != null &&
+                                    !coverage.satisfied &&
+                                    coverage.accept(position, sample.key, unit.fps)
+                            ) {
+                                if (firstPresentationUs == null)
+                                    firstPresentationUs = position.presentationUs
+                                val pts = position.presentationUs - firstPresentationUs!!
+                                muxer.video(sample, pts)
                             }
                         }
+                        is XmMediaUnit.Alaw -> {
+                            mapper.audio(unit.bytes.size)
+                            val first = coverage.first
+                            if (first != null) {
+                                val startOfAudio =
+                                    audioEnd ?: maxOf(first, lastPosition?.time ?: first)
+                                val allowed =
+                                    if (startOfAudio < end)
+                                        minOf(
+                                                unit.bytes.size.toLong(),
+                                                Duration.between(startOfAudio, end).toNanos() /
+                                                    125_000,
+                                            )
+                                            .toInt()
+                                    else 0
+                                if (allowed > 0) {
+                                    val pts = Duration.between(first, startOfAudio).toNanos() / 1000
+                                    muxer.audio(
+                                        if (allowed == unit.bytes.size) unit.bytes
+                                        else unit.bytes.copyOf(allowed),
+                                        pts,
+                                    )
+                                    audioEnd = startOfAudio.plusNanos(allowed * 125_000L)
+                                }
+                            }
+                        }
+                        is XmMediaUnit.Metadata -> {
+                            coveredAtMetadata =
+                                coverage.last?.let { it >= end.minusSeconds(1) } == true &&
+                                    (audioEnd == null || audioEnd!! >= end.minusSeconds(1))
+                            if (coveredAtMetadata) demuxer.stop()
+                        }
+                        XmMediaUnit.UnsupportedAudio ->
+                            muxer.audioDescription = "Video only: unsupported camera audio"
                     }
-                    XmMediaUnit.UnsupportedAudio ->
-                        muxer.audioDescription = "Video only: unsupported camera audio"
                 }
-            }
             try {
                 val budget =
                     minOf(4L * 1024 * 1024 * 1024, file.parentFile!!.usableSpace - 8 * 1024 * 1024)
@@ -155,18 +169,22 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
                             "Insufficient storage during export"
                         }
                         demuxer.feed(chunk)
-                        !coverage.satisfied || (audioEnd?.let { it < end } == true)
+                        !coveredAtMetadata &&
+                            (!coverage.satisfied || (audioEnd?.let { it < end } == true))
                     }
                 // Natural EOS is sufficient for a whole-file export only when its
                 // last frame actually reaches the requested end within one second.
                 val naturalCoverage =
                     outcome == CompletionReason.NATURAL_END &&
                         coverage.last?.let { !it.isBefore(end.minusSeconds(1)) } == true
-                require(coverage.satisfied || naturalCoverage) {
+                require(coverage.satisfied || naturalCoverage || coveredAtMetadata) {
                     "Incomplete export: $outcome before requested media coverage"
                 }
                 muxer.finish()
-                validateRecordingMp4(file)
+                validateRecordingMp4(
+                    file,
+                    Duration.between(coverage.first, coverage.last).toNanos() / 1000,
+                )
                 verifyFirstExportFrame(file) { exportContext.ensureActive() }
                 RecordingExportResult(
                     file,
@@ -175,7 +193,8 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
                     coverage.first!!,
                     coverage.last!!,
                     bytes,
-                    if (coverage.satisfied) CompletionReason.INTERVAL_SATISFIED else outcome,
+                    if (coverage.satisfied || coveredAtMetadata) CompletionReason.INTERVAL_SATISFIED
+                    else outcome,
                     muxer.audioDescription,
                 )
             } catch (e: Throwable) {
@@ -566,7 +585,7 @@ private class IncrementalAacEncoder(
     }
 }
 
-fun validateRecordingMp4(file: File) {
+fun validateRecordingMp4(file: File, expectedVideoSpanUs: Long? = null) {
     val extractor = MediaExtractor()
     try {
         extractor.setDataSource(file.absolutePath)
@@ -598,6 +617,11 @@ fun validateRecordingMp4(file: File) {
             require(count >= 2 && last > 0) { "Export has no meaningful media samples" }
             if (mime.startsWith("video/")) {
                 require(key) { "Export has no random access point" }
+                expectedVideoSpanUs?.let { expected ->
+                    require(expected >= 0 && kotlin.math.abs(last - expected) <= 1_250_000) {
+                        "Export presentation duration disagrees with camera media coverage"
+                    }
+                }
                 video = true
             }
             extractor.unselectTrack(track)

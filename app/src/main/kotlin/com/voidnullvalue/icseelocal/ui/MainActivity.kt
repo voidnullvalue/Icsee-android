@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity() {
 
                 val liveControlViewModel: LiveControlViewModel = viewModel()
                 val deviceManagementViewModel: DeviceManagementViewModel = viewModel()
+                val recordingViewModel: com.voidnullvalue.icseelocal.recordings.RecordingViewModel = viewModel()
 
                 val screen = nav.current
                 // Family keys include the channel index so opening a different
@@ -187,13 +188,13 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         onOpenFullRecordings = {
-                            nav.replaceTop(Screen.LiveControl(liveControlViewModel.currentCameraId ?: current.cameraId, liveControlViewModel.currentChannelIndex))
-                            nav.push(
-                                Screen.PlaybackBrowser(
-                                    liveControlViewModel.currentCameraId ?: current.cameraId,
-                                    liveControlViewModel.currentChannelIndex,
-                                ),
-                            )
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            val liveChannel = liveControlViewModel.currentChannelIndex
+                            val recordingChannel = if (recordingViewModel.state.value.cameraId == id)
+                                recordingViewModel.selectedChannelIndex else liveChannel
+                            recordingViewModel.handoff()
+                            nav.replaceTop(Screen.LiveControl(id, liveChannel))
+                            nav.push(Screen.PlaybackBrowser(id, recordingChannel))
                         },
                         onBack = { nav.pop() },
                         liveControlViewModel = liveControlViewModel,
@@ -218,10 +219,19 @@ class MainActivity : ComponentActivity() {
                     is Screen.ImageSettings -> ImageSettingsScreen(
                         onBack = { nav.pop() },
                     )
-                    is Screen.PlaybackBrowser -> PlaybackBrowserScreen(
-                        cameraId = current.cameraId, channelIndex = current.channelIndex,
-                        onBack = { nav.pop() },
-                    )
+                    is Screen.PlaybackBrowser -> {
+                        val returnsToLive = nav.stack.dropLast(1).lastOrNull() is Screen.LiveControl
+                        val back: () -> Unit = {
+                            if (returnsToLive) recordingViewModel.handoff()
+                            nav.pop()
+                            Unit
+                        }
+                        androidx.activity.compose.BackHandler(onBack = back)
+                        PlaybackBrowserScreen(
+                            cameraId = current.cameraId, channelIndex = current.channelIndex,
+                            onBack = back, viewModel = recordingViewModel,
+                        )
+                    }
                     is Screen.BlePairing -> BlePairingScreen(
                         onPaired = { paired -> nav.replaceTop(Screen.CameraSettings(null, prefillBle = paired)) },
                         onCancel = { nav.pop() },

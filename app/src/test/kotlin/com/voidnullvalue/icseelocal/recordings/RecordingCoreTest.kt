@@ -168,6 +168,79 @@ class RecordingCoreTest {
         assertEquals(TimingConfidence.FRAME_CADENCE, pos.confidence)
     }
 
+    @Test
+    fun quantizedGopAnchorsDoNotAccumulatePresentationDriftOrFalseClockErrors() {
+        val begin = cameraTime("2026-12-11 13:50:00")!!
+        val mapper = RecordingTimeMapper(begin)
+        var previousPts = -1L
+        var last: MediaPosition? = null
+        val count = 34 * 120
+        repeat(count) { picture ->
+            val device = if (picture % 34 == 0) begin.plusSeconds(picture / 12L) else null
+            val position =
+                mapper.video(
+                    XmMediaUnit.Video(byteArrayOf(1), RecordingCodec.HEVC, 12, 2304, 2592, device)
+                )
+            assertTrue(position.presentationUs > previousPts)
+            previousPts = position.presentationUs
+            last = position
+        }
+        val expectedUs = (count - 1) * 1_000_000L / 12
+        assertTrue(kotlin.math.abs(expectedUs - last!!.presentationUs) < 500_000)
+        assertTrue(
+            java.time.Duration.between(begin.plusSeconds(count / 12L), last!!.time).abs().seconds <=
+                1
+        )
+        try {
+            mapper.video(
+                XmMediaUnit.Video(byteArrayOf(1), RecordingCodec.HEVC, 12, 2304, 2592, begin)
+            )
+            fail("A verified camera-clock regression must still fail")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message!!.contains("backwards"))
+        }
+    }
+
+    @Test
+    fun fractionalCadenceIsLearnedFromCoarseAnchorsWithoutStretchingLongAudio() {
+        val begin = cameraTime("2026-12-11 13:50:00")!!
+        val mapper = RecordingTimeMapper(begin)
+        var previous = -1L
+        var last: MediaPosition? = null
+        repeat(3748) { picture ->
+            val device = if (picture % 34 == 0) begin.plusSeconds(picture * 80L / 1000) else null
+            val pos =
+                mapper.video(
+                    XmMediaUnit.Video(byteArrayOf(1), RecordingCodec.HEVC, 12, 2304, 2592, device)
+                )
+            assertTrue(pos.presentationUs > previous)
+            if (previous >= 0) assertTrue(pos.presentationUs - previous in 60_000..100_000)
+            previous = pos.presentationUs
+            last = pos
+        }
+        val actualVideoUs = 3747L * 80_000
+        assertTrue(
+            "Nominal 12 fps must not stretch a 12.5 fps source by twelve seconds",
+            kotlin.math.abs(last!!.presentationUs - actualVideoUs) < 500_000,
+        )
+    }
+
+    @Test
+    fun establishedAudioSampleClockRefinesFractionalVideoCadence() {
+        val begin = cameraTime("2026-12-11 13:50:00")!!
+        val mapper = RecordingTimeMapper(begin)
+        var last: MediaPosition? = null
+        repeat(3748) { picture ->
+            val device = if (picture % 34 == 0) begin.plusSeconds(picture * 80L / 1000) else null
+            last =
+                mapper.video(
+                    XmMediaUnit.Video(byteArrayOf(1), RecordingCodec.HEVC, 12, 2304, 2592, device)
+                )
+            mapper.audio(640) // 80 ms, independent of encoded picture byte size.
+        }
+        assertTrue(kotlin.math.abs(last!!.presentationUs - 3747L * 80_000) < 20_000)
+    }
+
     private fun videoPacket(picture: ByteArray): ByteArray {
         val packed = (26L shl 26) or (12L shl 22) or (1L shl 17) or (12L shl 12)
         val buffer =

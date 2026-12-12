@@ -43,6 +43,7 @@ fun RecordingBrowser(
     val playback by viewModel.playback.state.collectAsState()
     val engine by viewModel.playback.player.collectAsState()
     val audio by viewModel.playback.audio.collectAsState()
+    val settings by viewModel.playback.settings.collectAsState()
     val activity =
         generateSequence(LocalContext.current) {
                 (it as? android.content.ContextWrapper)?.baseContext
@@ -50,8 +51,8 @@ fun RecordingBrowser(
             .filterIsInstance<android.app.Activity>()
             .firstOrNull()
     DisposableEffect(cameraId, browserChannel) {
-        viewModel.enter(cameraId, browserChannel)
-        onDispose { if (activity?.isChangingConfigurations != true) viewModel.leave() }
+        val lease = viewModel.attach(cameraId, browserChannel)
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.detach(lease) }
     }
     var date by remember(catalog.day) { mutableStateOf(catalog.day?.toString().orEmpty()) }
     var jump by remember { mutableStateOf("12:00:00") }
@@ -227,27 +228,26 @@ fun RecordingBrowser(
             Button(onClick = { viewModel.playback.nextFootage() }) {
                 Text("Next available footage")
             }
-        var speed by remember { mutableFloatStateOf(1f) }
-        var volume by remember { mutableFloatStateOf(1f) }
+        val speed = settings.speed
+        val volume = settings.volume
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(
                 onClick = {
-                    speed =
+                    val nextSpeed =
                         when (speed) {
                             .5f -> 1f
                             1f -> 2f
                             2f -> 4f
                             else -> .5f
                         }
-                    viewModel.playback.setSpeed(speed)
+                    viewModel.playback.setSpeed(nextSpeed)
                 }
             ) {
                 Text("${speed}×")
             }
             TextButton(
                 onClick = {
-                    volume = if (volume > 0) 0f else 1f
-                    viewModel.playback.setVolume(volume)
+                    viewModel.playback.setVolume(if (volume > 0) 0f else 1f)
                 }
             ) {
                 Text(if (volume == 0f) "Unmute" else "Mute")
@@ -255,7 +255,6 @@ fun RecordingBrowser(
             Slider(
                 value = volume,
                 onValueChange = {
-                    volume = it
                     viewModel.playback.setVolume(it)
                 },
                 modifier = Modifier.weight(1f),

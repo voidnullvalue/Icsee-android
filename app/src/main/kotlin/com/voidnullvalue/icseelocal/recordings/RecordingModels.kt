@@ -196,3 +196,5 @@ data class RecordingPlaybackState(
     val completion: CompletionReason? = null,
     val nextAvailable: LocalDateTime? = null,
 )
+
+data class RecordingPlaybackSettings(val speed: Float = 1f, val volume: Float = 1f)

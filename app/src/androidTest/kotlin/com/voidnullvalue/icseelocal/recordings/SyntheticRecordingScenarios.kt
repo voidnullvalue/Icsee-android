@@ -5,6 +5,7 @@ internal fun syntheticScenario(
     source: ByteArray,
     lateAudio: Boolean = false,
     gap: Boolean = false,
+    maxPictures: Int = Int.MAX_VALUE,
 ): ByteArray {
     val output = java.io.ByteArrayOutputStream()
     var offset = 0
@@ -40,7 +41,11 @@ internal fun syntheticScenario(
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN)
                 .putInt(shifted.toInt())
         }
-        if (!lateAudio || marker != 0xFA || pictures > 15) output.write(unit)
+        if (
+            (marker !in setOf(0xFC, 0xFD) || pictures <= maxPictures) &&
+                (!lateAudio || marker != 0xFA || pictures > 15)
+        )
+            output.write(unit)
         offset += header + length
     }
     return output.toByteArray()

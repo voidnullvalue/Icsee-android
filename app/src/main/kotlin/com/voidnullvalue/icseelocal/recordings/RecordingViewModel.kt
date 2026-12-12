@@ -44,13 +44,17 @@ class RecordingViewModel(application: Application) :
     private var held: CameraDescriptor? = null
     private var requestedCamera = ""
     private var requestedChannel = 0
+    val selectedChannelIndex: Int
+        get() = requestedChannel
+
     private var resumeTime: LocalDateTime? = null
     private var resumePlaying = false
     private var generation = 0L
     private var focused = false
     private var job: Job? = null
     private var exportJob: Job? = null
-    private var releaseJob: Job? = null
+    private var attachment = 0L
+    private var navigationHandoff = false
     private val exportDirectory =
         File(application.cacheDir, "recordings-v2/exports").also { directory ->
             directory.mkdirs()
@@ -88,9 +92,23 @@ class RecordingViewModel(application: Application) :
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
     }
 
+    fun attach(cameraId: String, channelIndex: Int): Long {
+        val lease = ++attachment
+        enter(cameraId, channelIndex)
+        return lease
+    }
+
+    fun detach(lease: Long) {
+        if (lease == attachment) leave()
+    }
+
+    /** The router promises that the next destination owns this same recording browser. */
+    fun handoff() {
+        navigationHandoff = true
+    }
+
     fun enter(cameraId: String, channelIndex: Int) {
-        releaseJob?.cancel()
-        releaseJob = null
+        navigationHandoff = false
         if (
             focused &&
                 requestedCamera == cameraId &&
@@ -315,6 +333,7 @@ class RecordingViewModel(application: Application) :
                     temporary += file
                     val manager = RecordingExportManager { ready().recordingConnection() }
                     val base = _state.value.exportBytes
+                    var lastProgressAt = 0L
                     results +=
                         manager.export(
                             segment,
@@ -323,10 +342,20 @@ class RecordingViewModel(application: Application) :
                             file,
                             token,
                         ) { bytes ->
-                            _state.update {
-                                if (token == generation) it.copy(exportBytes = base + bytes) else it
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - lastProgressAt >= 100) {
+                                lastProgressAt = now
+                                _state.update {
+                                    if (token == generation) it.copy(exportBytes = base + bytes)
+                                    else it
+                                }
                             }
                         }
+                    _state.update {
+                        if (token == generation)
+                            it.copy(exportBytes = base + results.last().bytesReceived)
+                        else it
+                    }
                 }
                 ensureActive()
                 if (token != generation) return@launch
@@ -369,9 +398,11 @@ class RecordingViewModel(application: Application) :
     }
 
     fun cancelExport() {
+        val wasRunning = _state.value.exportRunning
         exportJob?.cancel()
         exportJob = null
-        _state.update { it.copy(exportRunning = false, exportMessage = "Export cancelled") }
+        if (wasRunning)
+            _state.update { it.copy(exportRunning = false, exportMessage = "Export cancelled") }
     }
 
     fun reconnect() {
@@ -409,17 +440,13 @@ class RecordingViewModel(application: Application) :
     }
 
     fun leave() {
-        releaseJob?.cancel()
-        // Moving between the live tab and full browser reuses the same owner.
-        releaseJob = viewModelScope.launch {
-            delay(250)
-            releaseFocus(false)
-        }
+        if (navigationHandoff) return
+        resumeTime = playback.state.value.actual ?: playback.state.value.requested ?: resumeTime
+        resumePlaying = false
+        releaseFocus(true)
     }
 
     private fun releaseFocus(preserveResume: Boolean) {
-        releaseJob?.cancel()
-        releaseJob = null
         if (!preserveResume) resumeTime = null
         focused = false
         generation++
@@ -433,10 +460,7 @@ class RecordingViewModel(application: Application) :
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        if (releaseJob?.isActive == true) {
-            releaseFocus(false)
-            return
-        }
+        navigationHandoff = false
         if (focused) {
             resumeTime = playback.state.value.actual ?: playback.state.value.requested
             resumePlaying =

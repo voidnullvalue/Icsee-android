@@ -43,6 +43,8 @@ class RecordingPlaybackInstrumentedTest {
                     throw java.io.IOException("Synthetic offline camera")
                 }
             controller.catalog(RecordingTimeline(listOf(RecordingSegment(identity, null))))
+            controller.setSpeed(2f)
+            controller.setVolume(0f)
             repeat(100) { controller.seek(begin.plusSeconds(it.toLong())) }
         }
         try {
@@ -53,6 +55,8 @@ class RecordingPlaybackInstrumentedTest {
             instrumentation.runOnMainSync { controller.seek(identity.end.plusSeconds(10), false) }
             withTimeout(1000) { controller.state.first { it.phase == PlaybackPhase.NoFootage } }
             assertEquals(1, calls.get())
+            instrumentation.runOnMainSync { controller.stop() }
+            assertEquals(RecordingPlaybackSettings(2f, 0f), controller.settings.value)
         } finally {
             instrumentation.runOnMainSync {
                 controller.stop()
@@ -69,14 +73,37 @@ class RecordingPlaybackInstrumentedTest {
 
     @Test fun pauseReleasesOldOperationAndResumeRendersAgain() = playback(lifecycle = true)
 
+    @Test fun footerAfterCoveredIntervalDoesNotBlockPlaybackCompletion() = playback(footer = true)
+
+    @Test
+    fun prematureFooterCannotEstablishCompletion() = playback(footer = true, prematureFooter = true)
+
+    @Test fun continuingMetadataCannotHideFrozenVideo() = playback(frozenVideo = true)
+
     private fun playback(
         lateAudio: Boolean = false,
         gap: Boolean = false,
         lifecycle: Boolean = false,
+        footer: Boolean = false,
+        prematureFooter: Boolean = false,
+        frozenVideo: Boolean = false,
     ): Unit = runBlocking {
         val fixture =
             instrumentation.context.assets.open("synthetic-18s.h264.xm").use { it.readBytes() }
-        val media = syntheticScenario(fixture, lateAudio = lateAudio, gap = gap)
+        val content =
+            syntheticScenario(
+                fixture,
+                lateAudio = lateAudio,
+                gap = gap,
+                maxPictures = if (frozenVideo) 5 else Int.MAX_VALUE,
+            )
+        val media =
+            if (footer)
+                content +
+                    byteArrayOf(0, 0, 1, 0xF9.toByte(), 14, 0, 8, 0) +
+                    ByteArray(8) +
+                    ByteArray(32) { 0x53 }
+            else content
         val firstRendered = CompletableDeferred<Unit>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val reader =
@@ -122,6 +149,14 @@ class RecordingPlaybackInstrumentedTest {
                                     }
                                     Thread.sleep(1)
                                 }
+                                if (frozenVideo)
+                                    repeat(30) {
+                                        send(
+                                            1422,
+                                            byteArrayOf(0, 0, 1, 0xF9.toByte(), 1, 0, 1, 0, 0),
+                                        )
+                                        delay(500)
+                                    }
                                 // The operation stays open with no EOS until the test cancels.
                                 read(client)
                             }
@@ -145,7 +180,14 @@ class RecordingPlaybackInstrumentedTest {
                             1u,
                         )
                     }
-                controller.catalog(RecordingTimeline(listOf(RecordingSegment(identity, null))))
+                val sourceIdentity =
+                    if (footer)
+                        identity.copy(end = begin.plusSeconds(if (prematureFooter) 30 else 18))
+                    else identity
+                controller.catalog(
+                    RecordingTimeline(listOf(RecordingSegment(sourceIdentity, null)))
+                )
+                if (footer) controller.setSpeed(4f)
                 scope.launch { controller.player.collect { it?.setVideoSurface(reader.surface) } }
                 controller.seek(begin, false)
             }
@@ -167,6 +209,29 @@ class RecordingPlaybackInstrumentedTest {
                     "Playback must not wait for the entire recording",
                     ready.bytes < media.size,
                 )
+                if (frozenVideo) {
+                    val failed =
+                        withTimeout(15000) {
+                            controller.state.first { it.phase == PlaybackPhase.Error }
+                        }
+                    assertTrue(
+                        failed.error.orEmpty(),
+                        failed.error.orEmpty().contains("stopped advancing"),
+                    )
+                }
+                if (footer) {
+                    val finished =
+                        withTimeout(12000) {
+                            controller.state.first {
+                                it.phase in setOf(PlaybackPhase.Ended, PlaybackPhase.Error)
+                            }
+                        }
+                    assertEquals(
+                        finished.error,
+                        if (prematureFooter) PlaybackPhase.Error else PlaybackPhase.Ended,
+                        finished.phase,
+                    )
+                }
                 if (lifecycle) {
                     instrumentation.runOnMainSync { controller.pause() }
                     val paused = controller.state.value

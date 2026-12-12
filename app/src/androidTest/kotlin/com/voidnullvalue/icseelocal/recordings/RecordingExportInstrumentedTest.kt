@@ -120,6 +120,12 @@ class RecordingExportInstrumentedTest {
                 assertEquals(begin, result.actualBegin)
                 assertTrue(result.actualEnd >= begin.plusSeconds(16))
                 validateRecordingMp4(output)
+                try {
+                    validateRecordingMp4(output, expectedVideoSpanUs = 1_000_000)
+                    fail("A playable container with materially wrong coverage must be rejected")
+                } catch (expected: IllegalArgumentException) {
+                    assertTrue(expected.message!!.contains("coverage"))
+                }
                 val extractor = android.media.MediaExtractor()
                 try {
                     extractor.setDataSource(output.absolutePath)
