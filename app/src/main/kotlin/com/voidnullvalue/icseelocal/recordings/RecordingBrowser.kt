@@ -12,9 +12,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -63,21 +63,35 @@ fun RecordingBrowser(
         playback.actual
             ?: playback.requested
             ?: catalog.timeline.segments.lastOrNull()?.identity?.begin
+    fun togglePlayback() {
+        if (
+            playback.phase in
+                setOf(
+                    PlaybackPhase.Playing,
+                    PlaybackPhase.Buffering,
+                    PlaybackPhase.Seeking,
+                    PlaybackPhase.Connecting,
+                )
+        )
+            viewModel.playback.pause()
+        else if (playback.phase == PlaybackPhase.Idle) viewModel.latest()
+        else viewModel.playback.resume()
+    }
     @Composable
     fun Surface(modifier: Modifier) {
         Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
             key(catalog.cameraId, catalog.channel) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        keepScreenOn = true
-                        setKeepContentOnPlayerReset(true)
-                    }
-                },
-                update = { it.player = engine },
-                modifier = Modifier.fillMaxSize(),
-            )
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            keepScreenOn = true
+                            setKeepContentOnPlayerReset(true)
+                        }
+                    },
+                    update = { it.player = engine },
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
             if (
                 playback.phase in
@@ -89,7 +103,10 @@ fun RecordingBrowser(
                     )
             )
                 CircularProgressIndicator()
-            if (engine == null)
+            if (
+                engine == null ||
+                    playback.phase in setOf(PlaybackPhase.Error, PlaybackPhase.NoFootage)
+            )
                 Text(
                     playback.error ?: playback.phase.name,
                     color = Color.White,
@@ -184,17 +201,7 @@ fun RecordingBrowser(
         playback.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = { viewModel.playback.jump(-10) }) { Text("−10s") }
-            Button(
-                onClick = {
-                    if (
-                        playback.phase == PlaybackPhase.Playing ||
-                            playback.phase == PlaybackPhase.Buffering
-                    )
-                        viewModel.playback.pause()
-                    else if (playback.phase == PlaybackPhase.Idle) viewModel.latest()
-                    else viewModel.playback.resume()
-                }
-            ) {
+            Button(onClick = { togglePlayback() }) {
                 Text(
                     if (
                         playback.phase == PlaybackPhase.Playing ||
@@ -330,6 +337,7 @@ fun RecordingBrowser(
             Text(
                 "Profile: ${viewModel.playback.profile} · ${viewModel.playback.transport}\n" +
                     "Requested: ${playback.requested} · actual: ${playback.actual}\n" +
+                    "Source: ${playback.requested?.let { catalog.timeline.at(it) }?.let { "${it.identity.begin} – ${it.identity.end} · ${it.bytes ?: "unknown"} bytes" }}\n" +
                     "${playback.codec} ${playback.width}×${playback.height} · $audio\n" +
                     "${playback.bytes} bytes · ${playback.bufferedDurationMs}ms buffered · Media3 ${playback.allocatorBytes} bytes\n" +
                     "Pictures received ${playback.receivedPictures} · rendered ${playback.renderedFrames} · decoder errors ${playback.decoderErrors}\n" +
@@ -344,6 +352,28 @@ fun RecordingBrowser(
         ) {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 Surface(Modifier.fillMaxSize())
+                Column(
+                    Modifier.align(Alignment.BottomCenter)
+                        .background(Color.Black.copy(alpha = .7f))
+                        .padding(12.dp)
+                ) {
+                    Text(selected?.wireTime() ?: playback.phase.name, color = Color.White)
+                    Row {
+                        TextButton(onClick = { viewModel.playback.jump(-10) }) { Text("−10s") }
+                        Button(onClick = { togglePlayback() }) {
+                            Text(
+                                if (
+                                    playback.phase in
+                                        setOf(PlaybackPhase.Playing, PlaybackPhase.Buffering)
+                                )
+                                    "Pause"
+                                else "Play"
+                            )
+                        }
+                        TextButton(onClick = { viewModel.playback.jump(10) }) { Text("+10s") }
+                        TextButton(onClick = { viewModel.playback.retry() }) { Text("Retry") }
+                    }
+                }
                 Button(
                     onClick = { fullscreen = false },
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
@@ -427,27 +457,53 @@ fun RecordingTimelineView(
                                 val pan = event.calculatePan()
                                 val anchor = center - span / 2 + centroid.x / size.width * span
                                 val next = (span / zoom).coerceIn(30f, 86400f)
-                                center = (anchor + (0.5f - centroid.x / size.width) * next - pan.x / size.width * next)
-                                    .coerceIn(next / 2, 86400f - next / 2)
+                                center =
+                                    (anchor + (0.5f - centroid.x / size.width) * next -
+                                            pan.x / size.width * next)
+                                        .coerceIn(next / 2, 86400f - next / 2)
                                 span = next
                                 event.changes.forEach { it.consume() }
                             } else if (!pinched) {
                                 val change = event.changes.firstOrNull { it.id == down.id }
                                 if (change != null) {
                                     val distance = change.position - down.position
-                                    if (!dragging && kotlin.math.abs(distance.y) > viewConfiguration.touchSlop && kotlin.math.abs(distance.y) > kotlin.math.abs(distance.x)) vertical = true
-                                    if (!vertical && kotlin.math.abs(distance.x) > viewConfiguration.touchSlop) dragging = true
+                                    if (
+                                        !dragging &&
+                                            kotlin.math.abs(distance.y) >
+                                                viewConfiguration.touchSlop &&
+                                            kotlin.math.abs(distance.y) >
+                                                kotlin.math.abs(distance.x)
+                                    )
+                                        vertical = true
+                                    if (
+                                        !vertical &&
+                                            kotlin.math.abs(distance.x) >
+                                                viewConfiguration.touchSlop
+                                    )
+                                        dragging = true
                                     if (dragging) {
-                                        if (span >= 86400f) scrub = time(change.position.x / size.width * span)
+                                        if (span >= 86400f)
+                                            scrub = time(change.position.x / size.width * span)
                                         else {
-                                            val delta = change.position.x - change.previousPosition.x
-                                            center = (center - delta / size.width * span).coerceIn(span / 2, 86400f - span / 2)
+                                            val delta =
+                                                change.position.x - change.previousPosition.x
+                                            center =
+                                                (center - delta / size.width * span).coerceIn(
+                                                    span / 2,
+                                                    86400f - span / 2,
+                                                )
                                             scrub = time(center)
                                         }
                                         change.consume()
                                     }
                                     if (count == 0 && !vertical) {
-                                        val target = if (dragging) scrub else time(center - span / 2 + down.position.x / size.width * span)
+                                        val target =
+                                            if (dragging) scrub
+                                            else
+                                                time(
+                                                    center - span / 2 +
+                                                        down.position.x / size.width * span
+                                                )
                                         scrub = null
                                         target?.let(onSeek)
                                     }
@@ -480,7 +536,14 @@ fun RecordingTimelineView(
                         Size(right - left, size.height - 32f),
                     )
             }
-            shown?.let { drawLine(if (scrub != null) Color.Yellow else Color.White, Offset(x(it), 0f), Offset(x(it), size.height), 3f) }
+            shown?.let {
+                drawLine(
+                    if (scrub != null) Color.Yellow else Color.White,
+                    Offset(x(it), 0f),
+                    Offset(x(it), size.height),
+                    3f,
+                )
+            }
         }
         scrub?.let { Text("Selected ${it.wireTime()}", style = MaterialTheme.typography.bodySmall) }
     }
@@ -499,26 +562,22 @@ private fun RecordingExportDialog(
     val end = cameraTime(endText)
     val seconds = if (begin != null && end != null) Duration.between(begin, end).seconds else -1L
     val estimate =
-        if (begin != null && end != null)
-            timeline.segments
-                .filter { it.identity.end > begin && it.identity.begin < end }
-                .let { segments ->
-                    if (segments.isNotEmpty() && segments.all { it.bytes != null })
-                        segments
-                            .sumOf { segment ->
-                                val overlap =
-                                    Duration.between(
-                                            maxOf(begin, segment.identity.begin),
-                                            minOf(end, segment.identity.end),
-                                        )
-                                        .seconds
-                                segment.bytes!!.toDouble() * overlap /
-                                    Duration.between(segment.identity.begin, segment.identity.end)
-                                        .seconds
-                            }
-                            .toLong()
-                    else null
-                }
+        if (begin != null && end != null && begin < end)
+            timeline.exportWindows(begin, end).let { windows ->
+                if (windows.isNotEmpty() && windows.all { it.segment.bytes != null })
+                    windows
+                        .sumOf { window ->
+                            window.segment.bytes!!.toDouble() *
+                                Duration.between(window.begin, window.end).seconds /
+                                Duration.between(
+                                        window.segment.identity.begin,
+                                        window.segment.identity.end,
+                                    )
+                                    .seconds
+                        }
+                        .toLong()
+                else null
+            }
         else null
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -30,7 +30,12 @@ data class RecordingIdentity(
 ) {
     init {
         require(cameraId.isNotBlank() && channel in 0..255 && stream in 0..1)
-        require(fileName.isNotBlank() && fileName.length <= 4096 && fileName.none { it.isISOControl() } && fileName.split('/').none { it == ".." })
+        require(
+            fileName.isNotBlank() &&
+                fileName.length <= 4096 &&
+                fileName.none { it.isISOControl() } &&
+                fileName.split('/').none { it == ".." }
+        )
         require(end > begin && Duration.between(begin, end).seconds <= 172800)
     }
 
@@ -90,9 +95,30 @@ data class RecordingTimeline(
     fun at(time: LocalDateTime) =
         segments.filter { it.contains(time) }.minByOrNull { it.identity.begin }
 
+    /** Cover each available instant once, even when catalogs expose overlapping aliases. */
+    fun exportWindows(begin: LocalDateTime, end: LocalDateTime): List<RecordingExportWindow> {
+        require(begin < end)
+        val windows = mutableListOf<RecordingExportWindow>()
+        var cursor = begin
+        while (cursor < end) {
+            val segment = at(cursor) ?: next(cursor)?.takeIf { it.identity.begin < end } ?: break
+            val from = maxOf(cursor, segment.identity.begin)
+            val until = minOf(end, segment.identity.end)
+            windows += RecordingExportWindow(segment, from, until)
+            cursor = until
+        }
+        return windows
+    }
+
     fun next(time: LocalDateTime) =
         segments.filter { it.identity.begin > time }.minByOrNull { it.identity.begin }
 }
+
+data class RecordingExportWindow(
+    val segment: RecordingSegment,
+    val begin: LocalDateTime,
+    val end: LocalDateTime,
+)
 
 fun recordingBytes(raw: String): Long? {
     val value = raw.trim()

@@ -15,8 +15,6 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 data class RecordingUiState(
@@ -100,6 +98,7 @@ class RecordingViewModel(application: Application) :
                 (held != null || job?.isActive == true)
         )
             return
+        val sameSelection = requestedCamera == cameraId && requestedChannel == channelIndex
         val restore = resumeTime.takeIf {
             requestedCamera == cameraId && requestedChannel == channelIndex
         }
@@ -109,7 +108,11 @@ class RecordingViewModel(application: Application) :
         requestedCamera = cameraId
         requestedChannel = channelIndex
         val token = ++generation
-        _state.value = RecordingUiState(cameraId = cameraId, channel = channelIndex, loading = true)
+        _state.value =
+            if (sameSelection) _state.value.copy(loading = true, message = null)
+            else RecordingUiState(cameraId = cameraId, channel = channelIndex, loading = true)
+        playback.catalog(_state.value.timeline, complete = false)
+        restore?.let { playback.restore(it, false) }
         job = viewModelScope.launch {
             try {
                 val found =
@@ -196,7 +199,8 @@ class RecordingViewModel(application: Application) :
 
     private suspend fun rpc(name: String, id: Int, value: JsonElement?): String? {
         val connection = ready()
-        return checkNotNull(connection.recordingCommands) { "Camera control session not ready" }.query(name, id, value)
+        return checkNotNull(connection.recordingCommands) { "Camera control session not ready" }
+            .query(name, id, value)
     }
 
     fun selectDay(
@@ -271,12 +275,19 @@ class RecordingViewModel(application: Application) :
     fun export(begin: LocalDateTime, end: LocalDateTime) {
         if (_state.value.exportRunning) return
         val token = generation
-        val segments =
-            _state.value.timeline.segments.filter {
-                it.identity.end > begin && it.identity.begin < end
+        if (begin >= end) {
+            _state.update { it.copy(exportMessage = "Invalid export interval") }
+            return
+        }
+        val windows = _state.value.timeline.exportWindows(begin, end)
+        val covered = windows.sumOf { java.time.Duration.between(it.begin, it.end).seconds }
+        if (covered != java.time.Duration.between(begin, end).seconds) {
+            _state.update {
+                it.copy(
+                    exportMessage =
+                        "Selected interval includes missing footage. Choose recorded intervals separately."
+                )
             }
-        if (segments.isEmpty() || begin >= end) {
-            _state.update { it.copy(exportMessage = "No footage in selected interval") }
             return
         }
         playback.pause()
@@ -293,7 +304,8 @@ class RecordingViewModel(application: Application) :
                 // Never concatenate unknown codec configurations. Each segment is
                 // validated and published as its own standard MP4.
                 val results = mutableListOf<RecordingExportResult>()
-                for (segment in segments) {
+                for (window in windows) {
+                    val segment = window.segment
                     val file =
                         File.createTempFile(
                             "recording_export_",
@@ -306,8 +318,8 @@ class RecordingViewModel(application: Application) :
                     results +=
                         manager.export(
                             segment,
-                            maxOf(begin, segment.identity.begin),
-                            minOf(end, segment.identity.end),
+                            window.begin,
+                            window.end,
                             file,
                             token,
                         ) { bytes ->
@@ -365,7 +377,10 @@ class RecordingViewModel(application: Application) :
     fun reconnect() {
         val found = camera ?: return
         val position = playback.state.value.actual ?: playback.state.value.requested
-        val shouldResume = position != null && playback.state.value.phase !in setOf(PlaybackPhase.Idle, PlaybackPhase.Paused, PlaybackPhase.Ended)
+        val shouldResume =
+            position != null &&
+                playback.state.value.phase !in
+                    setOf(PlaybackPhase.Idle, PlaybackPhase.Paused, PlaybackPhase.Ended)
         playback.reconnecting()
         viewModelScope.launch {
             try {
@@ -382,10 +397,13 @@ class RecordingViewModel(application: Application) :
                     releaseFocus(true)
                     enter(id, index)
                 }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 playback.connectionFailure(e.message ?: "Reconnect failed")
-                _state.update { it.copy(loading = false, message = e.message ?: "Reconnect failed") }
+                _state.update {
+                    it.copy(loading = false, message = e.message ?: "Reconnect failed")
+                }
             }
         }
     }
@@ -393,7 +411,10 @@ class RecordingViewModel(application: Application) :
     fun leave() {
         releaseJob?.cancel()
         // Moving between the live tab and full browser reuses the same owner.
-        releaseJob = viewModelScope.launch { delay(250); releaseFocus(false) }
+        releaseJob = viewModelScope.launch {
+            delay(250)
+            releaseFocus(false)
+        }
     }
 
     private fun releaseFocus(preserveResume: Boolean) {
@@ -412,7 +433,10 @@ class RecordingViewModel(application: Application) :
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        if (releaseJob?.isActive == true) { releaseFocus(false); return }
+        if (releaseJob?.isActive == true) {
+            releaseFocus(false)
+            return
+        }
         if (focused) {
             resumeTime = playback.state.value.actual ?: playback.state.value.requested
             resumePlaying =

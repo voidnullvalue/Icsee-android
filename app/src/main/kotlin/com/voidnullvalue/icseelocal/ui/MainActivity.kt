@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val liveUiState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
                 when (val current = screen) {
                     is Screen.CameraList -> CameraListScreen(
                         onOpenCamera = { id -> nav.push(Screen.LiveControl(id)) },
@@ -152,7 +153,8 @@ class MainActivity : ComponentActivity() {
                         prefillBle = current.prefillBle,
                         onDone = { nav.pop() },
                     )
-                    is Screen.LiveControl -> LiveControlWithAvTalk(
+                    is Screen.LiveControl -> liveUiState.SaveableStateProvider("live") {
+                        LiveControlWithAvTalk(
                         cameraId = current.cameraId,
                         channelIndex = current.channelIndex,
                         // Menu/navigation targets follow the camera the user has
@@ -197,6 +199,7 @@ class MainActivity : ComponentActivity() {
                         liveControlViewModel = liveControlViewModel,
                         deviceManagementViewModel = deviceManagementViewModel,
                     )
+                    }
                     is Screen.Diagnostics -> DiagnosticsScreen(
                         onBack = { nav.pop() },
                     )

@@ -210,7 +210,7 @@ fun LiveControlScreen(
     var fullscreen by remember { mutableStateOf(false) }
     var fsChromeVisible by remember { mutableStateOf(true) }
     var menuOpen by remember { mutableStateOf(false) }
-    var bottomTab by remember { mutableStateOf(LiveBottomTab.Controls) }
+    var bottomTab by androidx.compose.runtime.saveable.rememberSaveable(cameraId, channelIndex) { mutableStateOf(LiveBottomTab.Controls) }
     // Digital zoom (view transform — not PTZ optical zoom).
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
