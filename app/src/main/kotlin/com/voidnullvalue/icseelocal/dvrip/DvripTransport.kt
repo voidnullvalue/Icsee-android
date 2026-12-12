@@ -82,14 +82,24 @@ class DvripTransport(
     val isConnected: Boolean get() = socket != null && !closed.get()
 
     /** Connects and starts this transport's owned receive loop; returns once the socket is open. */
-    suspend fun connect() = withContext(Dispatchers.IO) {
-        check(socket == null) { "DvripTransport instances are single-use; create a new one per connection" }
+    suspend fun connect() = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { continuation ->
+        check(socket == null && !closed.get()) { "DvripTransport instances are single-use; create a new one per connection" }
         val s = Socket()
-        s.connect(InetSocketAddress(host, port), connectTimeoutMillis)
-        s.soTimeout = readPollTimeoutMillis
-        s.tcpNoDelay = true
         socket = s
-        receiveJob = ownerScope.launch { receiveLoop(s) }
+        val worker = ownerScope.launch {
+            try {
+                s.connect(InetSocketAddress(host, port), connectTimeoutMillis)
+                s.soTimeout = readPollTimeoutMillis
+                s.tcpNoDelay = true
+                if (!continuation.isActive || closed.get()) { s.close(); return@launch }
+                receiveJob = ownerScope.launch { receiveLoop(s) }
+                continuation.resumeWith(Result.success(Unit))
+            } catch (e: Exception) {
+                runCatching { s.close() }
+                if (continuation.isActive) continuation.resumeWith(Result.failure(e))
+            }
+        }
+        continuation.invokeOnCancellation { close(); worker.cancel() }
     }
 
     /** Next value of the (possibly session-shared) monotonic sequence counter. */

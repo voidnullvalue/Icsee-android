@@ -115,13 +115,9 @@ class MainActivity : ComponentActivity() {
                     else -> null
                 }
                 val deviceManagementFamily: Family? = when (val s = screen) {
-                    // Live also holds the device-mgmt session so recordings can
-                    // load under the stream without navigating away.
-                    is Screen.LiveControl -> Family(s.cameraId, s.channelIndex)
                     is Screen.DeviceManagement -> Family(s.cameraId, 0)
                     is Screen.ConfigEditor -> Family(s.cameraId, 0)
                     is Screen.ImageSettings -> Family(s.cameraId, 0)
-                    is Screen.PlaybackBrowser -> Family(s.cameraId, s.channelIndex)
                     else -> null
                 }
 

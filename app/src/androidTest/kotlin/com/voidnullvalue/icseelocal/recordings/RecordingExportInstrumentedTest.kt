@@ -1,0 +1,157 @@
+package com.voidnullvalue.icseelocal.recordings
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.voidnullvalue.icseelocal.crypto.NullSessionCrypto
+import com.voidnullvalue.icseelocal.dvrip.*
+import com.voidnullvalue.icseelocal.session.DvripCommandChannel
+import java.net.ServerSocket
+import java.net.Socket
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Only generated test-pattern footage on loopback. No camera credentials or LAN probes. */
+@RunWith(AndroidJUnit4::class)
+class RecordingExportInstrumentedTest {
+    @Test fun avcWithAlawExportsIncrementallyWithoutTerminator() = export("h264")
+
+    @Test fun hevcWithAlawExportsIncrementallyWithoutTerminator() = export("hevc")
+
+    private fun export(codec: String) = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val fixture =
+            instrumentation.context.assets.open("synthetic-18s.$codec.xm").use { it.readBytes() }
+        val begin = cameraTime("2026-12-01 12:30:00")!!
+        val segment =
+            RecordingSegment(
+                RecordingIdentity(
+                    "synthetic",
+                    2,
+                    "/hour.$codec",
+                    begin.minusMinutes(30),
+                    begin.plusMinutes(30),
+                ),
+                300_000_000,
+            )
+        val output =
+            java.io.File.createTempFile(
+                "test_export_",
+                ".mp4",
+                instrumentation.targetContext.cacheDir,
+            )
+        ServerSocket(0).use { server ->
+            val camera =
+                async(Dispatchers.IO) {
+                    server.accept().use { client ->
+                        client.soTimeout = 5000
+                        fun ack(id: Int) {
+                            client
+                                .getOutputStream()
+                                .write(
+                                    DvripFrame.of(
+                                            1u,
+                                            1u,
+                                            id,
+                                            DvripPayloads.encodeJson(
+                                                """{"Name":"OPPlayBack","Ret":100}"""
+                                            ),
+                                        )
+                                        .encode()
+                                )
+                        }
+                        read(client)
+                        ack(1425)
+                        read(client)
+                        ack(1421)
+                        // EndTime ignored and no zero-length terminator. The receiver
+                        // must close early after enough actual media arrives.
+                        runCatching {
+                            var position = 0
+                            while (position < fixture.size) {
+                                val end = minOf(position + 4096, fixture.size)
+                                client
+                                    .getOutputStream()
+                                    .write(
+                                        DvripFrame.of(
+                                                1u,
+                                                1u,
+                                                1426,
+                                                fixture.copyOfRange(position, end),
+                                            )
+                                            .encode()
+                                    )
+                                client.getOutputStream().flush()
+                                position = end
+                                Thread.sleep(1)
+                            }
+                            read(client)
+                        }
+                    }
+                }
+            try {
+                val manager = RecordingExportManager {
+                    val transport =
+                        DvripTransport(
+                            "127.0.0.1",
+                            server.localPort,
+                            incomingBufferFrames = 2,
+                            maxPayloadBytes = 256 * 1024,
+                        )
+                    RecordingConnection(
+                        transport,
+                        DvripCommandChannel(transport, 1u, NullSessionCrypto),
+                        1u,
+                    )
+                }
+                val started = android.os.SystemClock.elapsedRealtime()
+                val result =
+                    withTimeout(20000) {
+                        manager.export(segment, begin, begin.plusSeconds(16), output, 1)
+                    }
+                assertEquals(CompletionReason.INTERVAL_SATISFIED, result.completion)
+                assertTrue(result.bytesReceived < fixture.size)
+                assertEquals(begin, result.actualBegin)
+                assertTrue(result.actualEnd >= begin.plusSeconds(16))
+                validateRecordingMp4(output)
+                val extractor = android.media.MediaExtractor()
+                try {
+                    extractor.setDataSource(output.absolutePath)
+                    val formats =
+                        (0 until extractor.trackCount).map { extractor.getTrackFormat(it) }
+                    assertTrue(
+                        formats.any {
+                            it.getString(android.media.MediaFormat.KEY_MIME) == "audio/mp4a-latm"
+                        }
+                    )
+                    assertTrue(
+                        formats.any {
+                            it.getString(android.media.MediaFormat.KEY_MIME) ==
+                                if (codec == "h264") "video/avc" else "video/hevc"
+                        }
+                    )
+                } finally {
+                    extractor.release()
+                }
+                android.util.Log.i(
+                    "RecordingSyntheticTest",
+                    "$codec exportMs=${android.os.SystemClock.elapsedRealtime()-started} bytes=${result.bytesReceived} outputBytes=${output.length()}",
+                )
+            } finally {
+                output.delete()
+                camera.await()
+            }
+        }
+    }
+
+    private fun read(socket: Socket): DvripFrame {
+        val input = java.io.DataInputStream(socket.getInputStream())
+        val raw = ByteArray(20)
+        input.readFully(raw)
+        val header = DvripHeader.decode(raw)
+        val payload = ByteArray(header.payloadLength)
+        input.readFully(payload)
+        return DvripFrame(header, payload)
+    }
+}

@@ -83,7 +83,9 @@ class RecordingDownloadIndex(private val context: Context) {
     }
 
     fun thumbFile(identity: com.voidnullvalue.icseelocal.recordings.RecordingIdentity): File =
-        File(thumbDir(), identity.cacheKey + ".jpg")
+        com.voidnullvalue.icseelocal.recordings.RecordingCache(File(context.cacheDir,"recordings-v2")).let { cache ->
+            cache.evict(); cache.file(identity,thumbnail=true)
+        }
 
-    fun thumbDir(): File = File(context.cacheDir, "recording_thumbs_v2").also { it.mkdirs() }
+    fun thumbDir(): File = File(context.cacheDir, "recordings-v2/thumbs").also { it.mkdirs() }
 }
