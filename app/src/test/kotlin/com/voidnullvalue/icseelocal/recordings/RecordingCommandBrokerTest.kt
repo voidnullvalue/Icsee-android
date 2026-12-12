@@ -27,6 +27,34 @@ class RecordingCommandBrokerTest {
     private fun channel(frame: DvripFrame) = Json.parseToJsonElement(DvripPayloads.decodeJsonOrNull(frame.payload)!!).jsonObject["OPFileQuery"]!!.jsonObject["Channel"]!!.jsonPrimitive.int
     private suspend fun query(broker: RecordingCommandBroker, channel: Int) = broker.query("OPFileQuery", 1440, buildJsonObject { put("Channel", channel) })
 
+    @Test fun bareCameraTimeResponseDoesNotBlockRecordingBootstrap() = runBlocking {
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5000
+            val camera = async(Dispatchers.IO) {
+                server.accept().use { client ->
+                    client.soTimeout = 3000
+                    assertEquals(1452, read(client).header.messageId)
+                    val body = """{"Ret":100,"OPTimeQuery":"2026-12-11 22:00:00"}"""
+                    client.getOutputStream().write(DvripFrame.of(1u, 9u, 1453, DvripPayloads.encodeJson(body)).encode())
+                    client.getOutputStream().flush()
+                    read(client) // Keep the connection open until the next query.
+                    val empty = """{"Name":"","Ret":119}"""
+                    client.getOutputStream().write(DvripFrame.of(1u, 10u, 1441, DvripPayloads.encodeJson(empty)).encode())
+                    client.getOutputStream().flush()
+                }
+            }
+            val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val transport = DvripTransport("127.0.0.1", server.localPort)
+            try {
+                transport.connect()
+                val broker = RecordingCommandBroker(transport, DvripCommandChannel(transport, 1u, NullSessionCrypto), 1u, owner, 2000)
+                assertTrue(broker.query("OPTimeQuery", 1452, null)!!.contains("2026-12-11"))
+                assertTrue(query(broker, 0)!!.contains("119"))
+                camera.await()
+            } finally { transport.close(); owner.cancel() }
+        }
+    }
+
     @Test fun cancelledSentQueryIsDrainedBeforeNextChannelCanReceiveAReply() = runBlocking {
         ServerSocket(0,50,java.net.InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout=5000

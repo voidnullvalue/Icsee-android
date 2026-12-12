@@ -96,7 +96,7 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
             var bytes = 0L
             var lastPosition: MediaPosition? = null
             var audioEnd: LocalDateTime? = null
-            val demuxer = XmMediaDemuxer { unit ->
+            val demuxer = XmMediaDemuxer(allowLeadingPartial = true) { unit ->
                 when (unit) {
                     is XmMediaUnit.Video -> {
                         val position = mapper.video(unit)

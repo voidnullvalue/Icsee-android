@@ -11,9 +11,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 /**
- * One broker per authenticated control connection. A sent query is drained even
- * when its UI caller is cancelled; a timed-out connection cannot serve another
- * recording query until explicitly reconnected. No unverified sequence echo is assumed.
+ * One broker per authenticated control connection. A sent query is drained even when its UI caller
+ * is cancelled; a timed-out connection cannot serve another recording query until explicitly
+ * reconnected. No unverified sequence echo is assumed.
  */
 class RecordingCommandBroker(
     private val transport: DvripTransport,
@@ -32,7 +32,9 @@ class RecordingCommandBroker(
             put("Name", name)
             put("SessionID", "0x%08x".format(sessionId.toLong()))
             if (value != null) put(name, value)
-        }.toString()
+        }
+            .toString()
+        var observed = "no response"
         val request = owner.async {
             mutex.withLock {
                 if (caller?.isActive == false || !phase.compareAndSet(0, 1)) return@withLock null
@@ -40,25 +42,70 @@ class RecordingCommandBroker(
                 try {
                     withTimeout(timeoutMs) {
                         coroutineScope {
-                            val response = async(start = CoroutineStart.UNDISPATCHED) {
-                                transport.incomingFrames.mapNotNull { frame ->
-                                    if (frame.header.messageId != messageId + 1 || frame.header.session != sessionId) return@mapNotNull null
-                                    require(frame.payload.size <= 1024 * 1024) { "Recording response exceeds metadata budget" }
-                                    val text = commands.decodeResponse(frame) ?: return@mapNotNull null
-                                    val root = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return@mapNotNull null
-                                    val actual = root["Name"]?.jsonPrimitive?.content
-                                    val noFiles = messageId == 1440 && actual == null && root["Ret"]?.jsonPrimitive?.intOrNull in setOf(109, 119)
-                                    if (actual != name && !(name == "OPFileQuery" && actual == "FileList") && !noFiles) return@mapNotNull null
-                                    text
-                                }.first()
-                            }
+                            val response =
+                                async(start = CoroutineStart.UNDISPATCHED) {
+                                    transport.incomingFrames
+                                        .mapNotNull { frame ->
+                                            if (frame.header.messageId != messageId + 1)
+                                                return@mapNotNull null
+                                            observed =
+                                                "reply=${frame.header.messageId}, sessionMatches=${frame.header.session == sessionId}"
+                                            if (frame.header.session != sessionId)
+                                                return@mapNotNull null
+                                            require(frame.payload.size <= 1024 * 1024) {
+                                                "Recording response exceeds metadata budget"
+                                            }
+                                            val text =
+                                                commands.decodeResponse(frame)
+                                                    ?: return@mapNotNull null
+                                            val root =
+                                                runCatching {
+                                                        Json.parseToJsonElement(text).jsonObject
+                                                    }
+                                                    .getOrNull() ?: return@mapNotNull null
+                                            val actual = root["Name"]?.jsonPrimitive?.content
+                                            observed +=
+                                                ", name=${actual?.take(40)}, nameMatches=${actual == name}, ret=${root["Ret"]?.jsonPrimitive?.intOrNull}"
+                                            val noFiles =
+                                                messageId == 1440 &&
+                                                    actual.isNullOrBlank() &&
+                                                    root["Ret"]?.jsonPrimitive?.intOrNull in
+                                                        setOf(109, 119)
+                                            val bareTime =
+                                                name == "OPTimeQuery" &&
+                                                    messageId == 1452 &&
+                                                    actual.isNullOrBlank() &&
+                                                    runCatching {
+                                                            cameraTime(
+                                                                root["OPTimeQuery"]!!
+                                                                    .jsonPrimitive
+                                                                    .content
+                                                            )
+                                                        }
+                                                        .isSuccess
+                                            if (
+                                                actual != name &&
+                                                    !(name == "OPFileQuery" &&
+                                                        actual == "FileList") &&
+                                                    !noFiles &&
+                                                    !bareTime
+                                            )
+                                                return@mapNotNull null
+                                            text
+                                        }
+                                        .first()
+                                }
                             commands.sendJson(messageId, body)
                             response.await()
                         }
                     }
                 } catch (e: CancellationException) {
                     poisoned = true
-                    if (e is TimeoutCancellationException) throw IOException("Recording query timed out; reconnect before retrying", e)
+                    if (e is TimeoutCancellationException)
+                        throw IOException(
+                            "$name timed out ($observed); reconnect before retrying",
+                            e,
+                        )
                     throw e
                 } catch (e: Exception) {
                     poisoned = true
@@ -69,7 +116,8 @@ class RecordingCommandBroker(
         try {
             return request.await()
         } catch (e: CancellationException) {
-            if (caller?.isActive == true) throw IOException("Camera control session disconnected", e)
+            if (caller?.isActive == true)
+                throw IOException("Camera control session disconnected", e)
             throw e
         } finally {
             // Only unsent work may be cancelled. Sent work retains its receiver

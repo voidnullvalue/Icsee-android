@@ -3,9 +3,18 @@ package com.voidnullvalue.icseelocal.recordings
 import java.time.LocalDateTime
 
 /** Length-delimited XM framing described by OpenIPC/python-dvr. No packet/frame equivalence. */
-class XmMediaDemuxer(private val emit: (XmMediaUnit) -> Unit) {
+class XmMediaDemuxer(
+    private val allowLeadingPartial: Boolean = false,
+    private val emit: (XmMediaUnit) -> Unit,
+) {
+    private var synchronized = !allowLeadingPartial
+    var discardedPrefixBytes = 0L
+        private set
+
     private var pending = ByteArray(0)
     private var codec: RecordingCodec? = null
+    private var lastUnit = "none"
+    private var consumedBytes = 0L
     private var fps = 0
     private var width = 0
     private var height = 0
@@ -18,6 +27,33 @@ class XmMediaDemuxer(private val emit: (XmMediaUnit) -> Unit) {
             "Media buffer limit exceeded"
         }
         pending += bytes
+        if (!synchronized) {
+            var start = -1
+            for (i in 0..(pending.size - 16)) {
+                fun u(n: Int) = pending[i + n].toInt() and 255
+                if (u(0) != 0 || u(1) != 0 || u(2) != 1 || u(3) != 0xFC) continue
+                fun le(n: Int) = (0..3).fold(0L) { v, k -> v or (u(n + k).toLong() shl (8 * k)) }
+                if (
+                    (u(4) and 15) !in 2..3 ||
+                        (u(5) and 31) !in 1..30 ||
+                        (u(6) or ((u(4) and 0x30) shl 4)) == 0 ||
+                        (u(7) or ((u(4) and 0xC0) shl 2)) == 0 ||
+                        le(12) !in 1..MAX_UNIT_BYTES.toLong() ||
+                        unpackTime(le(8)) == null
+                )
+                    continue
+                start = i
+                break
+            }
+            val skip = if (start >= 0) start else (pending.size - 15).coerceAtLeast(0)
+            discardedPrefixBytes += skip
+            require(discardedPrefixBytes <= 4L * 1024 * 1024) {
+                "No XM video configuration within startup byte budget"
+            }
+            pending = pending.copyOfRange(skip, pending.size)
+            if (start < 0) return
+            synchronized = true
+        }
         var offset = 0
         while (pending.size - offset >= 8) {
             // Some streams use four-byte Annex-B prefixes for their XM markers.
@@ -33,7 +69,7 @@ class XmMediaDemuxer(private val emit: (XmMediaUnit) -> Unit) {
                     pending[offset + 1] == 0.toByte() &&
                     pending[offset + 2] == 1.toByte()
             ) {
-                "Unsupported recording framing: expected length-delimited XM media"
+                "Unsupported recording framing at offset $offset; expected XM media (consumed=$consumedBytes, previous=$lastUnit)"
             }
             val marker = pending[offset + 3].toInt() and 255
             val header =
@@ -56,6 +92,8 @@ class XmMediaDemuxer(private val emit: (XmMediaUnit) -> Unit) {
                 else le(if (marker == 0xFC) 12 else 4)
             require(length in 1..MAX_UNIT_BYTES.toLong()) { "Invalid or oversized XM unit" }
             if (pending.size - offset < header + length) break
+            lastUnit = "marker=${marker.toString(16)}, header=$header, length=$length"
+            consumedBytes += header + length
             val payload = pending.copyOfRange(offset + header, offset + header + length.toInt())
             when (marker) {
                 0xFC -> {
@@ -97,7 +135,9 @@ class XmMediaDemuxer(private val emit: (XmMediaUnit) -> Unit) {
     }
 
     fun finish() {
-        require(pending.isEmpty()) { "Incomplete XM media unit at end of stream" }
+        require(pending.isEmpty()) {
+            "Incomplete XM media unit at end of stream (pending=${pending.size}, consumed=$consumedBytes, previous=$lastUnit)"
+        }
     }
 
     companion object {

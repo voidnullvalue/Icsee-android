@@ -107,7 +107,7 @@ internal class XmRecordingExtractor(
     private var tracksEnded = false
     private var videoReady = false
     private var intervalEnded = false
-    private val demuxer = XmMediaDemuxer(::unit)
+    private val demuxer = XmMediaDemuxer(allowLeadingPartial = true, emit = ::unit)
     private val chunk = ByteArray(65536)
 
     override fun sniff(input: ExtractorInput) = true
