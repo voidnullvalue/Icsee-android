@@ -130,6 +130,11 @@ class RecordingPlaybackController(
                 session = owned
                 val began = initiatedAt
                 var rendered = false
+                val receivedBytes = java.util.concurrent.atomic.AtomicLong()
+                val receivedPictures = java.util.concurrent.atomic.AtomicLong()
+                val firstPosition = java.util.concurrent.atomic.AtomicReference<MediaPosition?>()
+                val latestPosition = java.util.concurrent.atomic.AtomicReference<MediaPosition?>()
+                val audioLabel = java.util.concurrent.atomic.AtomicReference("Audio: detecting")
                 val allocator =
                     androidx.media3.exoplayer.upstream.DefaultAllocator(
                         true,
@@ -163,6 +168,7 @@ class RecordingPlaybackController(
                                 _state.value.copy(
                                     phase = PlaybackPhase.Playing,
                                     firstFrameMs = SystemClock.elapsedRealtime() - began,
+                                    bytes = receivedBytes.get(),
                                 )
                         }
 
@@ -218,29 +224,18 @@ class RecordingPlaybackController(
                         }
                     }
                 )
-                val source =
-                    recordingMediaSource(
-                        scope,
-                        owned,
-                        onBytes = { bytes ->
-                            scope.launch {
-                                if (current()) _state.value = _state.value.copy(bytes = bytes)
-                            }
-                        },
-                        onPosition = { position ->
-                            scope.launch {
-                                if (current()) {
-                                    if (sourceStart == null) sourceStart = position.time
-                                    _state.value =
-                                        _state.value.copy(
-                                            confidence = position.confidence,
-                                            receivedPictures = _state.value.receivedPictures + 1,
-                                        )
-                                }
-                            }
-                        },
-                        onAudio = { label -> scope.launch { if (current()) _audio.value = label } },
-                    )
+                // IO producers update bounded snapshots, never enqueue one Main job per packet.
+                val source = recordingMediaSource(
+                    scope,
+                    owned,
+                    onBytes = receivedBytes::set,
+                    onPosition = { position ->
+                        firstPosition.compareAndSet(null, position)
+                        latestPosition.set(position)
+                        receivedPictures.incrementAndGet()
+                    },
+                    onAudio = audioLabel::set,
+                )
                 engine.setMediaSource(source)
                 engine.prepare()
                 engine.playWhenReady = true
@@ -258,12 +253,17 @@ class RecordingPlaybackController(
                             )
                         break
                     }
+                    if (sourceStart == null) sourceStart = firstPosition.get()?.time
+                    _audio.value = audioLabel.get()
                     val counters = engine.videoDecoderCounters
                     counters?.ensureUpdated()
                     val format = engine.videoFormat
                     _state.value =
                         _state.value.copy(
                             renderedFrames = counters?.renderedOutputBufferCount?.toLong() ?: 0,
+                            receivedPictures = receivedPictures.get(),
+                            bytes = receivedBytes.get(),
+                            confidence = latestPosition.get()?.confidence ?: TimingConfidence.APPROXIMATE,
                             codec = format?.sampleMimeType,
                             width = format?.width ?: 0,
                             height = format?.height ?: 0,
