@@ -71,6 +71,7 @@ class RecordingPlaybackInstrumentedTest {
         val fixture =
             instrumentation.context.assets.open("synthetic-18s.h264.xm").use { it.readBytes() }
         val media = syntheticScenario(fixture, lateAudio = lateAudio, gap = gap)
+        val firstRendered = CompletableDeferred<Unit>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val reader =
             android.media.ImageReader.newInstance(
@@ -101,10 +102,15 @@ class RecordingPlaybackInstrumentedTest {
                         send(1421, ack)
                         runCatching {
                             var offset = 0
+                            var prefixHeld = false
                             while (offset < media.size) {
                                 val end = minOf(offset + 4096, media.size)
                                 send(1422, media.copyOfRange(offset, end))
                                 offset = end
+                                if (!prefixHeld && offset >= minOf(65536, media.size)) {
+                                    prefixHeld = true
+                                    withTimeout(15000) { firstRendered.await() }
+                                }
                                 Thread.sleep(1)
                             }
                             // The operation stays open with no EOS until the test cancels.
@@ -140,6 +146,7 @@ class RecordingPlaybackInstrumentedTest {
                             it.phase == PlaybackPhase.Playing || it.phase == PlaybackPhase.Error
                         }
                     }
+                firstRendered.complete(Unit)
                 assertEquals(ready.error, PlaybackPhase.Playing, ready.phase)
                 assertNotNull(ready.firstFrameMs)
                 android.util.Log.i(
@@ -159,6 +166,7 @@ class RecordingPlaybackInstrumentedTest {
                 }
                 if (lateAudio) withTimeout(5000) { controller.audio.first { it == "G.711 A-law" } }
             } finally {
+                firstRendered.complete(Unit)
                 instrumentation.runOnMainSync {
                     controller.stop()
                     scope.cancel()

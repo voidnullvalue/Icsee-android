@@ -49,6 +49,11 @@ class RecordingRepository(
             var exhausted = false
             for (pageNumber in 0 until 40) {
                 val text = query(channel, cursor.wireTime(), end.wireTime(), type)
+                if (text != null && text.length > 1024 * 1024) {
+                    problems += "$date $type response exceeds metadata budget"
+                    exhausted = true
+                    break
+                }
                 val root = text?.let {
                     runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull()
                 }

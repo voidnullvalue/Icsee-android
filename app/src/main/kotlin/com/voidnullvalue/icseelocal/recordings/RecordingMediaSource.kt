@@ -203,6 +203,7 @@ internal class XmRecordingExtractor(
                 val relative = Duration.between(first!!.time, position.time).toNanos() / 1000
                 last = position.copy(presentationUs = relative)
                 if (sample.configurationChanged || !videoReady) {
+                    val dimensions = validatedVideoDimensions(sample)
                     val initialization =
                         if (sample.codec == RecordingCodec.HEVC)
                             listOf(sample.configuration.fold(ByteArray(0)) { a, b -> a + b })
@@ -210,8 +211,8 @@ internal class XmRecordingExtractor(
                     video.format(
                         Format.Builder()
                             .setSampleMimeType(sample.codec.mime)
-                            .setWidth(sample.width)
-                            .setHeight(sample.height)
+                            .setWidth(dimensions.first)
+                            .setHeight(dimensions.second)
                             .setInitializationData(initialization)
                             .build()
                     )
@@ -278,5 +279,6 @@ internal fun recordingMediaSource(
                 )
             },
         )
+        .setContinueLoadingCheckIntervalBytes(16 * 1024)
         .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
         .createMediaSource(MediaItem.fromUri("recording://local/${session.context.operation}"))

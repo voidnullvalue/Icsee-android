@@ -69,6 +69,7 @@ class RecordingCoverage(val begin: LocalDateTime, val end: LocalDateTime) {
     }
 }
 
+@androidx.media3.common.util.UnstableApi
 class RecordingExportManager(private val connection: suspend () -> RecordingConnection) {
     suspend fun export(
         segment: RecordingSegment,
@@ -166,6 +167,7 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
                 }
                 muxer.finish()
                 validateRecordingMp4(file)
+                verifyFirstExportFrame(file) { exportContext.ensureActive() }
                 RecordingExportResult(
                     file,
                     begin,
@@ -190,6 +192,7 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
  * Each track is written immediately; a bounded final interleave supports audio starting at any
  * time.
  */
+@androidx.media3.common.util.UnstableApi
 private class IncrementalRecordingMuxer(
     private val file: File,
     private val checkActive: () -> Unit,
@@ -211,8 +214,13 @@ private class IncrementalRecordingMuxer(
     fun video(sample: RecordingVideoSample, pts: Long) {
         checkActive()
         if (videoTrack < 0) {
+            val dimensions = validatedVideoDimensions(sample)
             val format =
-                MediaFormat.createVideoFormat(sample.codec.mime, sample.width, sample.height)
+                MediaFormat.createVideoFormat(
+                    sample.codec.mime,
+                    dimensions.first,
+                    dimensions.second,
+                )
             if (sample.codec == RecordingCodec.HEVC)
                 format.setByteBuffer(
                     "csd-0",
@@ -599,4 +607,102 @@ fun validateRecordingMp4(file: File) {
     } finally {
         extractor.release()
     }
+}
+
+/** Container flags alone do not establish that a random-access picture decodes. */
+private fun verifyFirstExportFrame(file: File, checkActive: () -> Unit) {
+    val probe = MediaExtractor()
+    val format: MediaFormat
+    try {
+        probe.setDataSource(file.absolutePath)
+        val index =
+            (0 until probe.trackCount).first {
+                probe
+                    .getTrackFormat(it)
+                    .getString(MediaFormat.KEY_MIME)
+                    .orEmpty()
+                    .startsWith("video/")
+            }
+        format = probe.getTrackFormat(index)
+    } finally {
+        probe.release()
+    }
+    val mime = checkNotNull(format.getString(MediaFormat.KEY_MIME))
+    val decoders =
+        android.media
+            .MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            .codecInfos
+            .filter { !it.isEncoder && mime in it.supportedTypes }
+            .sortedBy {
+                if (it.name.startsWith("c2.android.") || it.name.startsWith("OMX.google.")) 0 else 1
+            }
+            .take(3)
+    var lastFailure: Exception? = null
+    for (decoder in decoders) {
+        checkActive()
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(file.absolutePath)
+            val index =
+                (0 until extractor.trackCount).first {
+                    extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME) == mime
+                }
+            extractor.selectTrack(index)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, XmMediaDemuxer.MAX_UNIT_BYTES)
+            val engine = MediaCodec.createByCodecName(decoder.name)
+            codec = engine
+            engine.configure(format, null, null, 0)
+            engine.start()
+            val info = MediaCodec.BufferInfo()
+            val deadline = System.nanoTime() + 3_000_000_000L
+            var inputEnded = false
+            while (System.nanoTime() < deadline) {
+                checkActive()
+                if (!inputEnded) {
+                    val slot = engine.dequeueInputBuffer(10000)
+                    if (slot >= 0) {
+                        val input = checkNotNull(engine.getInputBuffer(slot))
+                        input.clear()
+                        val size = extractor.readSampleData(input, 0)
+                        if (size < 0) {
+                            engine.queueInputBuffer(
+                                slot,
+                                0,
+                                0,
+                                0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputEnded = true
+                        } else {
+                            require(size <= XmMediaDemuxer.MAX_UNIT_BYTES)
+                            engine.queueInputBuffer(slot, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val output = engine.dequeueOutputBuffer(info, 10000)
+                if (output >= 0) {
+                    val decoded = info.size > 0
+                    val ended = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    engine.releaseOutputBuffer(output, false)
+                    if (decoded) return
+                    if (ended) break
+                }
+            }
+            lastFailure = IllegalArgumentException("No decodable random-access frame in export")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            lastFailure = e
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            extractor.release()
+        }
+    }
+    throw IllegalArgumentException(
+        "Export video did not pass decoder validation on this device",
+        lastFailure,
+    )
 }

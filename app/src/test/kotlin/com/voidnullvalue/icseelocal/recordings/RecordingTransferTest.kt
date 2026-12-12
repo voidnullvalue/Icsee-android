@@ -84,6 +84,7 @@ class RecordingTransferTest {
     fun eventInsideHourStartsProgressivelyAndStopsByCoverageWithoutTerminator() = runBlocking {
         ServerSocket(0).use { server ->
             val sent = java.util.concurrent.atomic.AtomicInteger()
+            val consumed = kotlinx.coroutines.channels.Channel<Unit>(1)
             val serverJob =
                 async(Dispatchers.IO) {
                     server.accept().use { client ->
@@ -110,7 +111,9 @@ class RecordingTransferTest {
                             for (second in 0..1800) {
                                 send(client, 1426, packet(second), true)
                                 sent.incrementAndGet()
-                                Thread.sleep(2)
+                                // Deterministic test-network pacing: do not let tiny
+                                // synthetic frames all fit in the host TCP send buffer.
+                                if (withTimeout(5000) { consumed.receiveCatching().isClosed }) break
                             }
                         }
                     }
@@ -135,11 +138,16 @@ class RecordingTransferTest {
                     RecordingTransport.DOWNLOAD,
                 )
             val outcome =
-                withTimeout(5000) {
-                    session.stream {
-                        demuxer.feed(it)
-                        !coverage.satisfied
+                try {
+                    withTimeout(5000) {
+                        session.stream {
+                            demuxer.feed(it)
+                            consumed.trySend(Unit)
+                            !coverage.satisfied
+                        }
                     }
+                } finally {
+                    consumed.close()
                 }
             assertEquals(CompletionReason.INTERVAL_SATISFIED, outcome)
             assertTrue(firstBeforeComplete)

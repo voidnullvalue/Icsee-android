@@ -13,6 +13,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Only generated test-pattern footage on loopback. No camera credentials or LAN probes. */
+@androidx.media3.common.util.UnstableApi
 @RunWith(AndroidJUnit4::class)
 class RecordingExportInstrumentedTest {
     @Test fun avcWithAlawExportsIncrementallyWithoutTerminator() = export("h264")

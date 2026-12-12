@@ -163,7 +163,7 @@ class RecordingPlaybackController(
                 engine.addListener(
                     object : Player.Listener {
                         override fun onRenderedFirstFrame() {
-                            if (!current()) return
+                            if (!current() || rendered) return
                             rendered = true
                             _state.value =
                                 _state.value.copy(
