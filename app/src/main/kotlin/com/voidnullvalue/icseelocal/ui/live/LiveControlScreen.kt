@@ -154,6 +154,7 @@ import com.voidnullvalue.icseelocal.ui.devicemanagement.RecordingDayTimeline
 import com.voidnullvalue.icseelocal.video.isOnAir
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 
 private val OverlayBg = Color(0x99000000)
@@ -225,6 +226,7 @@ fun LiveControlScreen(
     val currentEntry by viewModel.currentEntry.collectAsState()
     val entries = remember(cameras) { buildPagerEntries(cameras) }
     val pagerState = rememberPagerState(initialPage = 0) { entries.size }
+    val settledPage = pagerState.settledPage
     // Initialize the pager from navigation before observing page changes.
     // A retained ViewModel from a different screen is not a selection.
     LaunchedEffect(cameraId, channelIndex, entries) {
