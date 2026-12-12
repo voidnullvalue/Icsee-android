@@ -45,7 +45,7 @@ jobs:
             adb pull "/sdcard/Movies/iCSeeLocalControl/$clip" "app/build/synthetic-exports/$clip"
             test -s "app/build/synthetic-exports/$clip"
             ffprobe -v error -show_streams -show_format "app/build/synthetic-exports/$clip" > "app/build/synthetic-exports/$clip.ffprobe.txt"
-            ffmpeg -v error -xerror -i "app/build/synthetic-exports/$clip" -f null -
+            ffmpeg -v error -xerror -i "app/build/synthetic-exports/$clip" -fps_mode:v passthrough -enc_time_base:v 1:1000000 -f null -
           done
       - name: Save media test results
         if: always()

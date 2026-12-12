@@ -70,7 +70,8 @@ Measurement row template:
 Use adb logcat filtered to sanitized app diagnostics and `adb shell dumpsys
 meminfo <package>` only on the maintainer-selected device. For exports:
 `ffprobe -v error -show_streams -show_format file.mp4` and
-`ffmpeg -v error -i file.mp4 -f null -` check container/decode health; visually
-compare overlay/content to the requested interval. Neither command alone proves
+`ffmpeg -v error -i file.mp4 -fps_mode:v passthrough -enc_time_base:v 1:1000000 -f null -` check container/decode health; visually
+compare overlay/content to the requested interval. Preserve variable presentation timestamps
+in the decoder check; a constant-rate null output can introduce its own timestamp rounding. Neither command alone proves
 that the camera honored StartTime. Retain any unresolved firmware limitation in
 the compatibility matrix before considering hardware acceptance.
