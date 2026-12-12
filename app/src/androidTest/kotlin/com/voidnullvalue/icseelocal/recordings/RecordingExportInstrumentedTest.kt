@@ -19,7 +19,7 @@ class RecordingExportInstrumentedTest {
 
     @Test fun hevcWithAlawExportsIncrementallyWithoutTerminator() = export("hevc")
 
-    private fun export(codec: String) = runBlocking {
+    private fun export(codec: String): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val fixture =
             instrumentation.context.assets.open("synthetic-18s.$codec.xm").use { it.readBytes() }
