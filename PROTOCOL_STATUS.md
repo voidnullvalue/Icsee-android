@@ -146,3 +146,13 @@ See [`AVTALK.md`](AVTALK.md) for the focused protocol/implementation notes. Cred
 - **Discovery no longer authenticates**: the subnet sweep discriminator is now a
   msg-1010 pre-login negotiate (answered by msg 1011 with no login), not a msg-1000
   login, and already-saved camera IPs are skipped entirely.
+
+## Recording regression update — 2026-12-11
+
+One authorized physical profile now renders native and progressive download
+recordings with HEVC/G.711 on Pixel 6 / Android 16. Bare time and empty-name
+no-files response compatibility and bounded startup synchronization were verified.
+A camera export passed desktop HEVC/AAC decoding. This is partial hardware
+validation, with incomplete newest-file behavior unresolved; it does not establish
+compatibility with the issue's IPC/NVR profiles. See
+[ADB_REGRESSION.md](docs/recordings/ADB_REGRESSION.md).

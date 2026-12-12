@@ -643,3 +643,20 @@ session and monotonic sequence without another login. Independent monitor
 connections were observed historically; applying this to playback remains a
 hardware-validation item. Every operation closes its socket on cancellation;
 there is no shared-control media heuristic accepting arbitrary Annex-B payloads.
+
+### Recording observations from authorized USB regression (2026-12-11)
+
+Firmware `V5.11.R02.000809V1.10010.346837.0000010` returned a successful
+bare OPTimeQuery value and OPFileQuery no-files Ret:119 with Name:"". Responses
+retained the authenticated header session and expected response message ID.
+Time-positioned recording data could start inside a media unit; bounded search
+for a validated FC configuration recovered both native 1422 and download 1426
+playback. Native ByName + StartTime rendered HEVC/G.711 on an owned media socket
+without another authenticated login for each seek. This does not verify ByTime,
+Locate, Pause, reverse, or other undocumented action parameters.
+
+A 16-second requested download export completed by media coverage after about
+3.08 MB, including declared keyframe preroll; a newest partial recording failed
+coverage and was not published. These observations apply only to this profile.
+See [ADB regression](docs/recordings/ADB_REGRESSION.md) for measurements and
+limitations. No raw media, credentials, or packet captures are committed.
