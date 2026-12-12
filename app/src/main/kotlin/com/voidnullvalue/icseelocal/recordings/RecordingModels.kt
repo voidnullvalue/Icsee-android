@@ -30,7 +30,7 @@ data class RecordingIdentity(
 ) {
     init {
         require(cameraId.isNotBlank() && channel in 0..255 && stream in 0..1)
-        require(fileName.isNotBlank() && fileName.length <= 4096)
+        require(fileName.isNotBlank() && fileName.length <= 4096 && fileName.none { it.isISOControl() } && fileName.split('/').none { it == ".." })
         require(end > begin && Duration.between(begin, end).seconds <= 172800)
     }
 

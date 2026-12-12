@@ -63,6 +63,9 @@ class CameraSessionManager(
     private val history = BoundedHistory()
     val commandHistory get() = history.snapshot()
 
+    var recordingCommands: com.voidnullvalue.icseelocal.recordings.RecordingCommandBroker? = null
+        private set
+
     private var authenticatedSession: AuthenticatedSession? = null
     private var transport: DvripTransport? = null
     private var keepalive: KeepaliveTask? = null
@@ -114,6 +117,7 @@ class CameraSessionManager(
         transport?.close()
         transport = null
         commandChannel = null
+        recordingCommands = null
         if (ConnectionStateMachine.canTransition(_state.value, ConnectionState.Disconnected)) {
             _state.value = ConnectionState.Disconnected
         }
@@ -160,6 +164,7 @@ class CameraSessionManager(
             authenticatedSession = session
             val channel = DvripCommandChannel(t, session.sessionId, session.crypto)
             commandChannel = channel
+            recordingCommands = com.voidnullvalue.icseelocal.recordings.RecordingCommandBroker(t, channel, session.sessionId, scope)
             keepalive = KeepaliveTask(
                 channel = channel,
                 aliveIntervalSeconds = session.aliveIntervalSeconds,
@@ -200,6 +205,7 @@ class CameraSessionManager(
         transport?.close()
         transport = null
         commandChannel = null
+        recordingCommands = null
         val failed = ConnectionState.Failed("Connection to the camera was lost ($reason). Tap Reconnect.")
         if (ConnectionStateMachine.canTransition(_state.value, failed)) {
             _state.value = failed

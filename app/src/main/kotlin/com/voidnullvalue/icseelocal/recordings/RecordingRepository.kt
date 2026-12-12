@@ -16,6 +16,7 @@ class RecordingRepository(
     private val query: suspend (channel: Int, begin: String, end: String, type: String) -> String?
 ) {
     private val mutex = Mutex()
+    private val cacheAt = mutableMapOf<String, Long>()
     private val cache =
         object : LinkedHashMap<String, RecordingCatalog>(16, .75f, true) {
             override fun removeEldestEntry(
@@ -32,115 +33,82 @@ class RecordingRepository(
     ): RecordingCatalog = mutex.withLock {
         require(channel in 0..255)
         val key = "$camera/$channel/$day"
-        if (!refresh)
-            cache[key]?.let {
-                return@withLock it
-            }
+        if (!refresh && System.nanoTime() - (cacheAt[key] ?: 0L) < 60_000_000_000L) {
+            cache[key]?.let { return@withLock it }
+        }
         val all = linkedMapOf<RecordingIdentity, RecordingSegment>()
         val problems = mutableListOf<String>()
-        var metadataBytes = 0L
-        var catalogFull = false
-        // Include yesterday to retain a segment spanning midnight. Catalog types are
-        // firmware labels, not necessarily the actual codec; query both and dedupe.
+        val deadline = System.nanoTime() + 30_000_000_000L
+        var bytes = 0L
+        var stop = false
+        fun snapshot(complete: Boolean) = RecordingCatalog(RecordingTimeline(all.values.sortedBy { it.identity.begin }), complete, problems.distinct())
+        // Partition saturated intervals instead of assuming that a returned page
+        // is ordered, or that a timestamp cursor can enumerate equal starts.
         for (date in listOf(day, day.minusDays(1))) for (type in listOf("h264", "h265")) {
-            if (catalogFull) continue
-            var cursor = date.atStartOfDay()
-            val end = date.plusDays(1).atStartOfDay().minusSeconds(1)
-            var exhausted = false
-            for (pageNumber in 0 until 40) {
-                val text = query(channel, cursor.wireTime(), end.wireTime(), type)
-                if (text != null && text.length > 1024 * 1024) {
-                    problems += "$date $type response exceeds metadata budget"
-                    exhausted = true
+            if (stop) continue
+            val pending = ArrayDeque<Pair<java.time.LocalDateTime, java.time.LocalDateTime>>()
+            pending.add(date.atStartOfDay() to date.plusDays(1).atStartOfDay().minusSeconds(1))
+            var queries = 0
+            while (pending.isNotEmpty() && queries < 80 && !stop) {
+                if (System.nanoTime() > deadline) {
+                    problems += "Catalog time budget reached; results are partial"
+                    stop = true
                     break
                 }
-                val root = text?.let {
-                    runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull()
+                val (begin, end) = pending.removeFirst()
+                queries++
+                val text = try { query(channel, begin.wireTime(), end.wireTime(), type) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { problems += e.message ?: "Recording query failed"; stop = true; null }
+                if (text == null) {
+                    if (!stop) problems += "$date $type query did not return a response"
+                    stop = true
+                    break
                 }
-                val ret = root?.get("Ret")?.jsonPrimitive?.intOrNull
+                if (text.length > 1024 * 1024) { problems += "$date $type response exceeds metadata budget"; stop = true; break }
+                val root = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
+                val ret = (root?.get("Ret") as? JsonPrimitive)?.intOrNull
+                if (ret in setOf(109, 119)) continue // documented no-files responses
                 val entries = (root?.get("OPFileQuery") ?: root?.get("FileList")) as? JsonArray
-                if (ret != 100 || entries == null) {
+                if (ret !in setOf(100, 110, 111) || entries == null) {
                     problems += "$date $type query failed${ret?.let { " (Ret=$it)" }.orEmpty()}"
-                    exhausted = true
-                    break
+                    continue
                 }
                 val parsed = entries.mapNotNull { parseSegment(camera, channel, it) }
                 if (parsed.size != entries.size) problems += "$date $type contains invalid metadata"
-                val previousSize = all.size
-                for (segment in parsed) {
-                    if (
-                        segment.identity.end > day.atStartOfDay() &&
-                            segment.identity.begin < day.plusDays(1).atStartOfDay() &&
-                            segment.identity !in all
-                    ) {
-                        val estimate =
-                            segment.identity.fileName.length * 2L +
-                                segment.identity.cameraId.length * 2L +
-                                640L
-                        if (metadataBytes + estimate > METADATA_BUDGET_BYTES) {
-                            problems += "Catalog metadata budget reached; results are partial"
-                            catalogFull = true
-                            break
-                        }
-                        metadataBytes += estimate
-                        all[segment.identity] = segment
+                val inRange = parsed.filter { it.identity.begin <= end && it.identity.end >= begin }
+                if (inRange.size != parsed.size) problems += "$date $type returned records outside its requested interval"
+                for (segment in inRange) {
+                    if (segment.identity.end <= day.atStartOfDay() || segment.identity.begin >= day.plusDays(1).atStartOfDay() || segment.identity in all) continue
+                    val estimate = segment.identity.fileName.length * 2L + segment.identity.cameraId.length * 2L + 640L
+                    if (bytes + estimate > METADATA_BUDGET_BYTES) { problems += "Catalog metadata budget reached; results are partial"; stop = true; break }
+                    bytes += estimate
+                    all[segment.identity] = segment
+                }
+                if (date == day) onPartial(snapshot(false))
+                if (entries.size >= 64 || ret == 111) {
+                    if (inRange.isEmpty()) { problems += "$date $type range did not advance"; continue }
+                    val seconds = java.time.Duration.between(begin, end).seconds
+                    if (seconds == 0L) {
+                        problems += "$date $type timestamp is saturated; pagination cannot prove completeness"
+                    } else {
+                        val middle = begin.plusSeconds(seconds / 2)
+                        pending.addFirst(middle.plusSeconds(1) to end)
+                        pending.addFirst(begin to middle)
                     }
                 }
-                if (date == day)
-                    onPartial(
-                        RecordingCatalog(
-                            RecordingTimeline(all.values.sortedBy { it.identity.begin }),
-                            false,
-                            problems.distinct(),
-                        )
-                    )
-                if (catalogFull) {
-                    exhausted = true
-                    break
-                }
-                if (entries.size < 64) {
-                    exhausted = true
-                    break
-                }
-                val next = parsed.maxOfOrNull { it.identity.begin }
-                // Keep the maximum timestamp inclusive to avoid skipping equal starts.
-                // Firmware exposes no verified secondary cursor; report saturation.
-                if (next == null || next <= cursor || (date == day && all.size == previousSize)) {
-                    problems += "$date $type pagination stopped without proof of completeness"
-                    exhausted = true
-                    break
-                }
-                cursor = next
             }
-            if (!exhausted) problems += "$date $type page limit reached"
-            if (date == day)
-                onPartial(
-                    RecordingCatalog(
-                        RecordingTimeline(all.values.sortedBy { it.identity.begin }),
-                        false,
-                        problems.distinct(),
-                    )
-                )
+            if (pending.isNotEmpty()) problems += "$date $type query limit reached; results are partial"
         }
-        RecordingCatalog(
-                RecordingTimeline(all.values.sortedBy { it.identity.begin }),
-                problems.isEmpty(),
-                problems.distinct(),
-            )
-            .also {
-                cache[key] = it
-                while (
-                    cache.values.sumOf { catalog ->
-                        catalog.timeline.segments.sumOf { segment ->
-                            segment.identity.fileName.length * 2L +
-                                segment.identity.cameraId.length * 2L +
-                                640L
-                        }
-                    } > METADATA_BUDGET_BYTES
-                ) {
-                    cache.remove(cache.keys.first())
-                }
+        snapshot(problems.isEmpty()).also {
+            cache[key] = it
+            cacheAt[key] = System.nanoTime()
+            while (cache.values.sumOf { catalog -> catalog.timeline.segments.sumOf { segment -> segment.identity.fileName.length * 2L + segment.identity.cameraId.length * 2L + 640L } } > METADATA_BUDGET_BYTES) {
+                val oldest = cache.keys.first()
+                cache.remove(oldest); cacheAt.remove(oldest)
             }
+            cacheAt.keys.retainAll(cache.keys)
+        }
     }
 
     companion object {

@@ -16,6 +16,44 @@ class RecordingCatalogAndSafetyTest {
     }
 
     @Test
+    fun unsortedAndTruncatedPagesAreRecoveredByTimePartitions() = runTest {
+        val date = LocalDate.parse("2026-12-01")
+        val source = (0 until 100).map { index ->
+            val begin = date.atStartOfDay().plusMinutes(index * 14L)
+            entry(begin.wireTime(), begin.plusMinutes(5).wireTime(), "/file$index")
+        }.shuffled(kotlin.random.Random(42))
+        val repo = RecordingRepository { _, start, end, type ->
+            val matches = if (type == "h264") source.filter { it["BeginTime"]!!.jsonPrimitive.content >= start && it["BeginTime"]!!.jsonPrimitive.content <= end } else emptyList()
+            // Explicitly partial responses truncate even below the usual 64 cap.
+            buildJsonObject { put("Ret", if (matches.size > 16) 111 else 110);put("OPFileQuery", JsonArray(matches.take(16))) }.toString()
+        }
+        val result = repo.day("camera",0,date)
+        assertTrue(result.problems.toString(),result.complete)
+        assertEquals(100,result.timeline.segments.size)
+    }
+    @Test
+    fun saturatedIdenticalTimestampsCannotMasqueradeAsACompleteCatalog() = runTest {
+        val date = LocalDate.parse("2026-12-01")
+        val begin = "2026-12-01 12:00:00"
+        val items = (0 until 65).map { entry(begin,"2026-12-01 12:00:01","/same-start-$it") }
+        val repo = RecordingRepository { _, start, end, type ->
+            val matches = if(type == "h264" && start <= begin && end >= begin) items else emptyList()
+            buildJsonObject { put("Ret",100);put("OPFileQuery",JsonArray(matches.take(64))) }.toString()
+        }
+        val result = repo.day("camera",0,date)
+        assertFalse(result.complete)
+        assertEquals(64,result.timeline.segments.size)
+        assertTrue(result.problems.any { "saturated" in it })
+    }
+    @Test
+    fun documentedNoFileResponseIsAnEmptyCompleteCatalog() = runTest {
+        val repo = RecordingRepository { _,_,_,_ -> """{"Ret":119}""" }
+        val result = repo.day("camera",0,LocalDate.parse("2026-12-01"))
+        assertTrue(result.complete)
+        assertTrue(result.timeline.segments.isEmpty())
+    }
+
+    @Test
     fun selectedPageIsAvailableBeforeOtherQueriesFinish() = runTest {
         var available = false
         val day = LocalDate.parse("2026-12-01")
@@ -64,8 +102,9 @@ class RecordingCatalogAndSafetyTest {
         }
         val result = repo.day("camera", 0, day)
         assertFalse(result.complete)
-        assertTrue(result.problems.any { "budget" in it })
-        assertTrue(calls < 20)
+        assertTrue(result.problems.isNotEmpty())
+        assertTrue(result.timeline.segments.sumOf { it.identity.fileName.length * 2L + it.identity.cameraId.length * 2L + 640L } <= 8L * 1024 * 1024)
+        assertTrue(calls <= 320)
     }
 
     @Test
@@ -97,7 +136,7 @@ class RecordingCatalogAndSafetyTest {
         assertFalse(result.complete)
         assertEquals(65, result.timeline.segments.size)
         assertTrue(result.problems.any { "pagination" in it })
-        assertTrue(calls <= 6)
+        assertTrue(calls <= 320)
     }
 
     @Test

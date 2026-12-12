@@ -84,7 +84,8 @@ class RecordingPlaybackInstrumentedTest {
             { it.acquireLatestImage()?.close() },
             android.os.Handler(android.os.Looper.getMainLooper()),
         )
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10000
             val camera =
                 async(Dispatchers.IO) {
                     server.accept().use { client ->

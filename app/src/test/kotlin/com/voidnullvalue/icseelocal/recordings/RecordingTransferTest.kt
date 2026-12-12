@@ -82,7 +82,8 @@ class RecordingTransferTest {
 
     @Test
     fun eventInsideHourStartsProgressivelyAndStopsByCoverageWithoutTerminator() = runBlocking {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10000
             val sent = java.util.concurrent.atomic.AtomicInteger()
             val consumed = kotlinx.coroutines.channels.Channel<Unit>(1)
             val serverJob =
@@ -159,7 +160,8 @@ class RecordingTransferTest {
 
     @Test
     fun prematureStallIsNeverSuccessfulCoverage() = runBlocking {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10000
             val job =
                 async(Dispatchers.IO) {
                     server.accept().use { client ->
@@ -190,7 +192,8 @@ class RecordingTransferTest {
 
     @Test
     fun budgetDoesNotEstablishIntervalCoverage() = runBlocking {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10000
             val job =
                 async(Dispatchers.IO) {
                     server.accept().use { c ->
@@ -221,7 +224,8 @@ class RecordingTransferTest {
 
     @Test
     fun cancellationDuringClaimClosesOwnedSocketPromptly() = runBlocking {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10000
             val claimed = CompletableDeferred<Unit>()
             val job =
                 async(Dispatchers.IO) {
@@ -249,7 +253,8 @@ class RecordingTransferTest {
 
     @Test
     fun naturalTerminatorRemainsDistinctFromCoverage() = runBlocking {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10000
             val job =
                 async(Dispatchers.IO) {
                     server.accept().use { c ->

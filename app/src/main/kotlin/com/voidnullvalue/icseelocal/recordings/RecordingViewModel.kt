@@ -66,7 +66,6 @@ class RecordingViewModel(application: Application) :
                 }
                 ?.forEach { it.delete() }
         }
-    private val rpcMutex = Mutex()
     private val _state = MutableStateFlow(RecordingUiState())
     val state = _state.asStateFlow()
     val playback =
@@ -195,57 +194,10 @@ class RecordingViewModel(application: Application) :
         return current
     }
 
-    private suspend fun rpc(name: String, id: Int, value: JsonElement?): String? =
-        rpcMutex.withLock {
-            val manager = ready()
-            val connection = manager.controlTransport ?: return@withLock null
-            val channel = manager.commandChannel ?: return@withLock null
-            val sid =
-                when (val s = manager.state.value) {
-                    is ConnectionState.Authenticated -> s.sessionId
-                    is ConnectionState.Streaming -> s.sessionId
-                    else -> return@withLock null
-                }
-            withTimeoutOrNull(8000) {
-                coroutineScope {
-                    val response =
-                        async(start = CoroutineStart.UNDISPATCHED) {
-                            connection.incomingFrames
-                                .mapNotNull { frame ->
-                                    if (
-                                        frame.header.messageId != id + 1 ||
-                                            frame.header.session != sid
-                                    )
-                                        return@mapNotNull null
-                                    require(frame.payload.size <= 1024 * 1024) { "Recording response exceeds metadata budget" }
-                                    val text =
-                                        channel.decodeResponse(frame) ?: return@mapNotNull null
-                                    val obj =
-                                        runCatching { Json.parseToJsonElement(text).jsonObject }
-                                            .getOrNull() ?: return@mapNotNull null
-                                    val responseName = obj["Name"]?.jsonPrimitive?.content
-                                    if (
-                                        responseName != name &&
-                                            !(name == "OPFileQuery" && responseName == "FileList")
-                                    )
-                                        return@mapNotNull null
-                                    text
-                                }
-                                .first()
-                        }
-                    channel.sendJson(
-                        id,
-                        buildJsonObject {
-                            put("Name", name)
-                            put("SessionID", "0x%08x".format(sid.toLong()))
-                            if (value != null) put(name, value)
-                        }
-                            .toString(),
-                    )
-                    response.await()
-                }
-            }
-        }
+    private suspend fun rpc(name: String, id: Int, value: JsonElement?): String? {
+        val connection = ready()
+        return checkNotNull(connection.recordingCommands) { "Camera control session not ready" }.query(name, id, value)
+    }
 
     fun selectDay(
         day: LocalDate,
@@ -271,12 +223,12 @@ class RecordingViewModel(application: Application) :
                 val result =
                     repository.day(state.cameraId, state.channel, day, refresh) { partial ->
                         if (token == generation && _state.value.day == day) {
-                            playback.catalog(partial.timeline)
+                            playback.catalog(partial.timeline, complete = false)
                             _state.update { it.copy(timeline = partial.timeline) }
                         }
                     }
                 if (token != generation || _state.value.day != day) return@launch
-                playback.catalog(result.timeline)
+                playback.catalog(result.timeline, complete = result.complete)
                 if (latest) playback.latest()
                 if (restore) {
                     resumeTime
@@ -412,11 +364,29 @@ class RecordingViewModel(application: Application) :
 
     fun reconnect() {
         val found = camera ?: return
+        val position = playback.state.value.actual ?: playback.state.value.requested
+        val shouldResume = position != null && playback.state.value.phase !in setOf(PlaybackPhase.Idle, PlaybackPhase.Paused, PlaybackPhase.Ended)
         playback.reconnecting()
         viewModelScope.launch {
-            val credentials = store.credentialsFor(found.id) ?: CameraCredentials("", "")
-            registry.reconnect(found.host, found.dvripPort, credentials)
-            playback.retry()
+            try {
+                val credentials = store.credentialsFor(found.id) ?: CameraCredentials("", "")
+                registry.reconnect(found.host, found.dvripPort, credentials)
+                ready()
+                resumeTime = position
+                resumePlaying = shouldResume
+                val day = _state.value.day
+                if (day != null) selectDay(day, refresh = true, restore = true)
+                else {
+                    val id = requestedCamera
+                    val index = requestedChannel
+                    releaseFocus(true)
+                    enter(id, index)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                playback.connectionFailure(e.message ?: "Reconnect failed")
+                _state.update { it.copy(loading = false, message = e.message ?: "Reconnect failed") }
+            }
         }
     }
 

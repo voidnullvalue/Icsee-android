@@ -35,6 +35,7 @@ class RecordingPlaybackController(
     private var session: DvripPlaybackSession? = null
     private var selected: LocalDateTime? = null
     private var timeline = RecordingTimeline(emptyList())
+    private var catalogComplete = true
     private var sourceStart: LocalDateTime? = null
     private val capabilities =
         context.getSharedPreferences("recording_capabilities_v1", Context.MODE_PRIVATE)
@@ -48,8 +49,12 @@ class RecordingPlaybackController(
     var volume = 1f
         private set
 
-    fun catalog(value: RecordingTimeline) {
+    fun catalog(value: RecordingTimeline, complete: Boolean = true) {
+        val pending = _state.value.requested
+        val awaiting = _state.value.phase == PlaybackPhase.NoFootage && !catalogComplete
         timeline = value
+        catalogComplete = complete
+        if (awaiting && pending != null && value.at(pending) != null) seek(pending, false)
     }
 
     fun seek(time: LocalDateTime, debounce: Boolean = true) {
@@ -100,7 +105,7 @@ class RecordingPlaybackController(
                 _state.value.copy(
                     phase = PlaybackPhase.NoFootage,
                     actual = null,
-                    error = "No footage at selected time",
+                    error = if (catalogComplete) "No footage at selected time" else "No known footage in this partial catalog; refresh or choose another date",
                 )
             return
         }
@@ -330,9 +335,16 @@ class RecordingPlaybackController(
     }
 
     fun reconnecting() {
+        selected = _state.value.actual ?: selected
+        seekJob?.cancel()
+        invalidate()
         reconnectCount++
         _state.value =
             _state.value.copy(phase = PlaybackPhase.Reconnecting, reconnectCount = reconnectCount)
+    }
+
+    fun connectionFailure(message: String) {
+        _state.value = _state.value.copy(phase = PlaybackPhase.Error, error = message)
     }
 
     fun nextFootage() {
@@ -364,6 +376,7 @@ class RecordingPlaybackController(
     fun stop() {
         seekJob?.cancel()
         invalidate()
+        selected = null
         _state.value = RecordingPlaybackState()
     }
 }
