@@ -73,4 +73,11 @@ class AnnexBStreamSplitterTest {
         assertEquals(0, s2.feed(nal(0, 0, 0, 0)).size)
         assertEquals(0, s2.finish().size)
     }
+    @Test
+    fun `offsets point to the NAL payload not the following start code`() {
+        val s = AnnexBStreamSplitter()
+        val data = sc3 + nal(0x65, 0, 4) + sc4 + nal(0x41)
+        val out = data.flatMap { s.feed(byteArrayOf(it)) } + s.finish()
+        assertEquals(listOf(3L, 10L), out.map { it.first })
+    }
 }

@@ -1018,7 +1018,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
             playUri = uri,
             playBuffering = false,
             playProgressBytes = 0,
-            playTitle = clip.beginTime,
+            playTitle = clip.beginTime + if (RecordedClipExporter.dropsAudio(clip.beginTime, clip.endTime, RecordedClipExporter.parseFileLengthKb(clip.sizeText))) " (video only)" else "",
             playError = null,
         )
     }
@@ -1074,6 +1074,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                             begin = clip.beginTime,
                             end = clip.endTime,
                             cacheDir = cache,
+                            fileSizeKb = RecordedClipExporter.parseFileLengthKb(clip.sizeText),
                             onProgress = { bytes ->
                                 _state.value = _state.value.copy(playProgressBytes = bytes)
                             },
@@ -1173,7 +1174,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     playUri = android.net.Uri.fromFile(finalFile).toString(),
                     playBuffering = false,
                     playError = null,
-                    playTitle = "$date $startTime–$endTime" + if (videoOnly) " (video only)" else "",
+                    playTitle = "$date $startTime–$endTime (approximate range)" + if (videoOnly) " (video only)" else "",
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1236,7 +1237,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 when (result) {
                     is SavedVideo.Success -> _state.value = _state.value.copy(
                         savedVideoUri = result.uri, savedVideoLabel = result.label,
-                        statusMessage = "Saved ${date} ${startTime}–${endTime}" +
+                        statusMessage = "Saved ${date} ${startTime}–${endTime} (approximate range)" +
                             if (videoOnly) " (video only — audio is not included in long exports)" else "",
                     )
                     is SavedVideo.Failure -> _state.value = _state.value.copy(errorMessage = result.reason)
@@ -1412,6 +1413,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                             fileBegin = clip.beginTime,
                             fileEnd = clip.endTime,
                             outFile = temp,
+                            fileSizeKb = RecordedClipExporter.parseFileLengthKb(clip.sizeText),
                             onProgress = { bytes ->
                                 _state.value = _state.value.copy(downloadProgressBytes = bytes)
                             },

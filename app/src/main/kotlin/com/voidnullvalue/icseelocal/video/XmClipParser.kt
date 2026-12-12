@@ -321,7 +321,8 @@ object XmHevcMuxer {
 
             // MediaMuxer expects tracks interleaved by ascending PTS. Writing all
             // video then all audio often yields silent MP4s on OEM muxers.
-            var vi = 0
+            var vi = frames.indices.firstOrNull { isKey(frames[it]) && it.toLong() * fileFrameDurUs >= trimStartUs } ?: -1
+            require(vi >= 0 && vi * fileFrameDurUs < trimEndUs) { "No keyframe in requested recording range" }
             var ai = 0
             val audioSamples = aac?.samples.orEmpty()
             val audioDur = aac?.sampleDurUs ?: 0L
@@ -352,7 +353,8 @@ object XmHevcMuxer {
                     vi++
                 } else {
                     val sample = audioSamples[ai]
-                    info.set(0, sample.size, aPts, android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                    if (aPts < trimStartUs || aPts >= trimEndUs) { ai++; continue }
+                    info.set(0, sample.size, aPts - trimStartUs, android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME)
                     muxer.writeSampleData(audioIdx!!, java.nio.ByteBuffer.wrap(sample), info)
                     ai++
                 }

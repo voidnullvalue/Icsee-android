@@ -36,9 +36,9 @@ internal class AnnexBStreamSplitter {
     fun feed(chunk: ByteArray): List<Pair<Long, ByteArray>> {
         val out = ArrayList<Pair<Long, ByteArray>>()
         for ((idx, b0) in chunk.withIndex()) {
+            require(pending.size() < 16 * 1024 * 1024) { "Recording NAL exceeds memory limit" }
             val b = b0.toInt() and 0xFF
             if (b == 0) {
-                if (zerosTail == 0) nalStartOffset = bytesFed + idx
                 pending.write(b)
                 zerosTail++
             } else if (b == 1 && zerosTail >= 2) {
@@ -208,7 +208,7 @@ internal class StreamingClipMuxer(
 
     private fun mediaTime(byteOffset: Long): Long =
         if (domainTotalBytes > 0) {
-            domainStartUs + byteOffset * domainDurationUs / domainTotalBytes
+            domainStartUs + (byteOffset.toDouble() * domainDurationUs / domainTotalBytes).toLong()
         } else {
             domainStartUs
         }
