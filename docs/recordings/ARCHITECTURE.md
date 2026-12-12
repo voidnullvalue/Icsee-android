@@ -15,6 +15,8 @@ pass through the phone timezone, and no recording operation sets a camera clock.
   state. General camera configuration remains in DeviceManagementViewModel.
 - `RecordingPlaybackController`: coalesced time seeks, immutable generations,
   Media3 ownership, rendered-first-frame readiness, watchdog and user retries.
+  A short focus handoff reuses the owner between the live tab and full browser;
+  channel changes still invalidate immediately and create a fresh video surface.
 - `DvripPlaybackSession`: one owned socket per operation, reusing authenticated
   session crypto and sequence. No secondary login. Only 1422 native or 1426
   download media is accepted. Closing the socket invalidates delayed data.

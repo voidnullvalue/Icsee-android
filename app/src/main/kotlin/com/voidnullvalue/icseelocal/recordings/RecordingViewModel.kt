@@ -52,6 +52,7 @@ class RecordingViewModel(application: Application) :
     private var focused = false
     private var job: Job? = null
     private var exportJob: Job? = null
+    private var releaseJob: Job? = null
     private val exportDirectory =
         File(application.cacheDir, "recordings-v2/exports").also { directory ->
             directory.mkdirs()
@@ -91,6 +92,8 @@ class RecordingViewModel(application: Application) :
     }
 
     fun enter(cameraId: String, channelIndex: Int) {
+        releaseJob?.cancel()
+        releaseJob = null
         if (
             focused &&
                 requestedCamera == cameraId &&
@@ -214,6 +217,7 @@ class RecordingViewModel(application: Application) :
                                             frame.header.session != sid
                                     )
                                         return@mapNotNull null
+                                    require(frame.payload.size <= 1024 * 1024) { "Recording response exceeds metadata budget" }
                                     val text =
                                         channel.decodeResponse(frame) ?: return@mapNotNull null
                                     val obj =
@@ -416,9 +420,15 @@ class RecordingViewModel(application: Application) :
         }
     }
 
-    fun leave() = releaseFocus(false)
+    fun leave() {
+        releaseJob?.cancel()
+        // Moving between the live tab and full browser reuses the same owner.
+        releaseJob = viewModelScope.launch { delay(250); releaseFocus(false) }
+    }
 
     private fun releaseFocus(preserveResume: Boolean) {
+        releaseJob?.cancel()
+        releaseJob = null
         if (!preserveResume) resumeTime = null
         focused = false
         generation++
@@ -432,6 +442,7 @@ class RecordingViewModel(application: Application) :
     }
 
     override fun onStop(owner: LifecycleOwner) {
+        if (releaseJob?.isActive == true) { releaseFocus(false); return }
         if (focused) {
             resumeTime = playback.state.value.actual ?: playback.state.value.requested
             resumePlaying =
@@ -447,7 +458,7 @@ class RecordingViewModel(application: Application) :
     }
 
     override fun onCleared() {
-        leave()
+        releaseFocus(false)
         ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
     }
 }

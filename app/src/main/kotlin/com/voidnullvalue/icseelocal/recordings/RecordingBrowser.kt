@@ -12,6 +12,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -64,6 +66,7 @@ fun RecordingBrowser(
     @Composable
     fun Surface(modifier: Modifier) {
         Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
+            key(catalog.cameraId, catalog.channel) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -75,6 +78,7 @@ fun RecordingBrowser(
                 update = { it.player = engine },
                 modifier = Modifier.fillMaxSize(),
             )
+            }
             if (
                 playback.phase in
                     setOf(
@@ -403,36 +407,55 @@ fun RecordingTimelineView(
             Modifier.fillMaxWidth()
                 .height(64.dp)
                 .background(Color(0xFF222222))
-                .pointerInput(day, span, center) {
-                    detectTapGestures { p ->
-                        val target = time(center - span / 2 + p.x / size.width * span)
+                .semantics { contentDescription = "Recording timeline" }
+                .pointerInput(day) {
+                    // A single recognizer owns taps, one-finger scrubbing and pinch
+                    // zoom so competing detectors cannot consume each other's drags.
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var dragging = false
+                        var pinched = false
+                        var vertical = false
+                        var pressed = true
+                        while (pressed) {
+                            val event = awaitPointerEvent()
+                            val count = event.changes.count { it.pressed }
+                            if (count >= 2) {
+                                pinched = true
+                                val centroid = event.calculateCentroid()
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                val anchor = center - span / 2 + centroid.x / size.width * span
+                                val next = (span / zoom).coerceIn(30f, 86400f)
+                                center = (anchor + (0.5f - centroid.x / size.width) * next - pan.x / size.width * next)
+                                    .coerceIn(next / 2, 86400f - next / 2)
+                                span = next
+                                event.changes.forEach { it.consume() }
+                            } else if (!pinched) {
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change != null) {
+                                    val distance = change.position - down.position
+                                    if (!dragging && kotlin.math.abs(distance.y) > viewConfiguration.touchSlop && kotlin.math.abs(distance.y) > kotlin.math.abs(distance.x)) vertical = true
+                                    if (!vertical && kotlin.math.abs(distance.x) > viewConfiguration.touchSlop) dragging = true
+                                    if (dragging) {
+                                        if (span >= 86400f) scrub = time(change.position.x / size.width * span)
+                                        else {
+                                            val delta = change.position.x - change.previousPosition.x
+                                            center = (center - delta / size.width * span).coerceIn(span / 2, 86400f - span / 2)
+                                            scrub = time(center)
+                                        }
+                                        change.consume()
+                                    }
+                                    if (count == 0 && !vertical) {
+                                        val target = if (dragging) scrub else time(center - span / 2 + down.position.x / size.width * span)
+                                        scrub = null
+                                        target?.let(onSeek)
+                                    }
+                                }
+                            }
+                            pressed = event.changes.any { it.pressed }
+                        }
                         scrub = null
-                        onSeek(target)
-                    }
-                }
-                .pointerInput(day, span) {
-                    detectDragGestures(
-                        onDragEnd = {
-                            val target = scrub
-                            scrub = null
-                            target?.let(onSeek)
-                        },
-                        onDragCancel = { scrub = null },
-                    ) { change, drag ->
-                        change.consume()
-                        center = (center - drag.x / size.width * span).coerceIn(0f, 86400f)
-                        scrub = time(center)
-                    }
-                }
-                .pointerInput(day, span, center) {
-                    detectTransformGestures { centroid, pan, zoom, _ ->
-                        val anchor = center - span / 2 + centroid.x / size.width * span
-                        val next = (span / zoom).coerceIn(30f, 86400f)
-                        center =
-                            (anchor + (0.5f - centroid.x / size.width) * next -
-                                    pan.x / size.width * next)
-                                .coerceIn(0f, 86400f)
-                        span = next
                     }
                 }
         ) {
@@ -457,14 +480,7 @@ fun RecordingTimelineView(
                         Size(right - left, size.height - 32f),
                     )
             }
-            shown?.let { drawLine(Color.White, Offset(x(it), 0f), Offset(x(it), size.height), 3f) }
-            if (scrub != null)
-                drawLine(
-                    Color.Yellow,
-                    Offset(size.width / 2, 0f),
-                    Offset(size.width / 2, size.height),
-                    2f,
-                )
+            shown?.let { drawLine(if (scrub != null) Color.Yellow else Color.White, Offset(x(it), 0f), Offset(x(it), size.height), 3f) }
         }
         scrub?.let { Text("Selected ${it.wireTime()}", style = MaterialTheme.typography.bodySmall) }
     }
