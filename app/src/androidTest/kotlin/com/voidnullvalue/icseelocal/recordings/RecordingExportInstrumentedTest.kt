@@ -152,12 +152,16 @@ class RecordingExportInstrumentedTest {
                 } finally {
                     extractor.release()
                 }
-                output.copyTo(
-                    java.io.File(
-                        instrumentation.targetContext.filesDir,
-                        "synthetic_${codec}_${if (lateAudio) "late" else "normal"}.mp4",
-                    ),
-                    overwrite = true,
+                val name = "synthetic_${codec}_${if (lateAudio) "late" else "normal"}.mp4"
+                val published =
+                    com.voidnullvalue.icseelocal.video.RecordedVideoStore.save(
+                        instrumentation.targetContext,
+                        output,
+                        name,
+                    )
+                assertTrue(
+                    "Generated export publication must succeed",
+                    published is com.voidnullvalue.icseelocal.video.SavedVideo.Success,
                 )
                 android.util.Log.i(
                     "RecordingSyntheticTest",
