@@ -158,7 +158,12 @@ class DvripTransport(
     private suspend fun receiveLoop(s: Socket) {
         val assembler = DvripFrameAssembler(maxPayloadBytes)
         val buf = ByteArray(65536)
-        val input = s.getInputStream()
+        val input = try {
+            s.getInputStream()
+        } catch (e: IOException) {
+            if (!closed.get()) _stats.update { it.copy(lastError = "read failed: ${e.message}") }
+            return
+        }
         while (kotlin.coroutines.coroutineContext.isActive && !closed.get()) {
             val n = try {
                 input.read(buf)
