@@ -1,0 +1,161 @@
+package com.voidnullvalue.icseelocal.recordings
+
+import android.content.Context
+import android.os.SystemClock
+import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import java.time.LocalDateTime
+
+/** Main-dispatcher ownership. Each seek invalidates the old socket, decoder and callbacks. */
+@UnstableApi
+class RecordingPlaybackController(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val connection: suspend () -> RecordingConnection,
+) {
+    private val _state = MutableStateFlow(RecordingPlaybackState())
+    val state = _state.asStateFlow()
+    private val _player = MutableStateFlow<ExoPlayer?>(null)
+    val player = _player.asStateFlow()
+    private val _audio = MutableStateFlow("Audio: detecting")
+    val audio = _audio.asStateFlow()
+    private var generation = 0L
+    private var operation: Job? = null
+    private var seekJob: Job? = null
+    private var session: DvripPlaybackSession? = null
+    private var selected: LocalDateTime? = null
+    private var timeline = RecordingTimeline(emptyList())
+    private var sourceStart: LocalDateTime? = null
+    private val capabilities = context.getSharedPreferences("recording_capabilities_v1",Context.MODE_PRIVATE)
+    var profile: String = "unknown"
+    var transport: RecordingTransport = RecordingTransport.NATIVE
+        private set
+    var speed = 1f
+        private set
+    var volume = 1f
+        private set
+
+    fun catalog(value: RecordingTimeline) { timeline = value }
+    fun seek(time: LocalDateTime, debounce: Boolean = true) {
+        selected = time
+        seekJob?.cancel()
+        // Immediate feedback and invalidation, with only the newest seek opening a socket.
+        invalidate()
+        val token = generation
+        _state.value = RecordingPlaybackState(PlaybackPhase.Seeking,requested=time,operation=token)
+        seekJob = scope.launch { if (debounce) delay(300); if (token == generation) start(time,token) }
+    }
+    private fun invalidate() {
+        generation++
+        session?.close();session=null
+        operation?.cancel();operation=null
+        _player.value?.release();_player.value=null
+        sourceStart=null
+    }
+    private fun start(time: LocalDateTime, token: Long, fallback: Boolean = false) {
+        val segment = timeline.at(time)
+        if (segment == null) { _state.value = _state.value.copy(phase=PlaybackPhase.NoFootage,actual=null,error="No footage at selected time");return }
+        operation = scope.launch {
+            try {
+                _state.value = _state.value.copy(phase=PlaybackPhase.Connecting,error=null)
+                val ready = connection()
+                if (token != generation) { ready.transport.close();return@launch }
+                val capabilityKey = segment.identity.cameraId + "/" + profile
+                val mode = if (fallback || capabilities.getBoolean(capabilityKey,false)) RecordingTransport.DOWNLOAD else RecordingTransport.NATIVE
+                transport = mode
+                val immutable = PlaybackContext(segment.identity,ready.sessionId,token,time,segment.identity.end)
+                val owned = DvripPlaybackSession(ready,immutable,mode)
+                session = owned
+                val began = SystemClock.elapsedRealtime()
+                var rendered = false
+                val engine = ExoPlayer.Builder(context.applicationContext,DefaultRenderersFactory(context).setEnableDecoderFallback(true))
+                    .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(500,2500,200,300)
+                        .setTargetBufferBytes(12 * 1024 * 1024).setPrioritizeTimeOverSizeThresholds(false).build())
+                    .build()
+                _player.value = engine
+                _audio.value = "Audio: detecting"
+                engine.volume = volume
+                engine.setPlaybackSpeed(speed)
+                fun current() = token == generation && _player.value === engine
+                engine.addListener(object : Player.Listener {
+                    override fun onRenderedFirstFrame() {
+                        if (!current()) return
+                        rendered = true
+                        _state.value = _state.value.copy(phase=PlaybackPhase.Playing,firstFrameMs=SystemClock.elapsedRealtime()-began)
+                    }
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (!current()) return
+                        when (playbackState) {
+                            Player.STATE_BUFFERING -> _state.value = _state.value.copy(phase=PlaybackPhase.Buffering)
+                            Player.STATE_ENDED -> {
+                                val next = timeline.next(time)
+                                // Continue only genuinely adjacent footage; gaps remain visible.
+                                if (next != null && next.identity.begin == segment.identity.end) seek(next.identity.begin,false)
+                                else _state.value = _state.value.copy(phase=PlaybackPhase.Ended)
+                            }
+                        }
+                    }
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (!current()) return
+                        val rejected = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<PlaybackRejected>().firstOrNull()
+                        if (mode == RecordingTransport.NATIVE && rejected?.ret in setOf(102,103,607)) {
+                            capabilities.edit().putBoolean(capabilityKey,true).apply()
+                            scope.launch { if (current()) { invalidate();start(time,generation,true) } }
+                        } else {
+                            owned.close()
+                            _state.value = _state.value.copy(phase=PlaybackPhase.Error,error=error.cause?.message ?: error.message ?: "Recording playback failed")
+                        }
+                    }
+                })
+                val source = recordingMediaSource(scope,owned,
+                    onBytes={ bytes -> scope.launch { if (current()) _state.value = _state.value.copy(bytes=bytes) } },
+                    onPosition={ position -> scope.launch {
+                        if (current()) {
+                            if (sourceStart == null) sourceStart=position.time
+                            _state.value = _state.value.copy(confidence=position.confidence)
+                        }
+                    } },onAudio={ label -> scope.launch { if (current()) _audio.value=label } })
+                engine.setMediaSource(source);engine.prepare();engine.playWhenReady=true
+                while (current()) {
+                    delay(100)
+                    if (!rendered && SystemClock.elapsedRealtime()-began > 10000) {
+                        owned.close();engine.stop()
+                        _state.value = _state.value.copy(phase=PlaybackPhase.Error,error="No video frame received. Retry or select progressive download transport.")
+                        break
+                    }
+                    if (rendered && engine.isPlaying) {
+                        _state.value = _state.value.copy(phase=PlaybackPhase.Playing,
+                            actual=sourceStart?.plusNanos(engine.currentPosition * 1_000_000))
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (token == generation) _state.value = _state.value.copy(phase=PlaybackPhase.Error,error=e.message ?: "Camera unreachable") }
+        }
+    }
+    fun useDownloadTransport() {
+        val time = selected ?: return
+        val identity = timeline.at(time)?.identity ?: return
+        capabilities.edit().putBoolean(identity.cameraId+"/"+profile,true).apply()
+        seek(time,false)
+    }
+    fun pause() {
+        val position = _state.value.actual ?: selected ?: return
+        selected=position
+        seekJob?.cancel();invalidate()
+        _state.value = _state.value.copy(phase=PlaybackPhase.Paused,actual=position)
+    }
+    fun resume() { selected?.let { seek(it,false) } }
+    fun retry() { selected?.let { seek(it,false) } }
+    fun nextFootage() { selected?.let { t -> timeline.next(t)?.let { seek(it.identity.begin,false) } } }
+    fun jump(seconds: Long) { (_state.value.actual ?: selected)?.let { seek(it.plusSeconds(seconds)) } }
+    fun latest() { timeline.segments.maxByOrNull { it.identity.end }?.let { seek(maxOf(it.identity.begin,it.identity.end.minusSeconds(10)),false) } }
+    fun setSpeed(value: Float) { speed=value.coerceIn(.25f,4f);_player.value?.setPlaybackSpeed(speed) }
+    fun setVolume(value: Float) { volume=value.coerceIn(0f,1f);_player.value?.volume=volume }
+    fun stop() { seekJob?.cancel();invalidate();_state.value=RecordingPlaybackState() }
+}

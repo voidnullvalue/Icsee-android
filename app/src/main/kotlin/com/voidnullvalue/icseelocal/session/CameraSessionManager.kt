@@ -63,6 +63,7 @@ class CameraSessionManager(
     private val history = BoundedHistory()
     val commandHistory get() = history.snapshot()
 
+    private var authenticatedSession: AuthenticatedSession? = null
     private var transport: DvripTransport? = null
     private var keepalive: KeepaliveTask? = null
     private var connectJob: Job? = null
@@ -73,6 +74,17 @@ class CameraSessionManager(
     /** The authenticated control connection's command channel -- null until [ConnectionState.Authenticated]. PTZ (and any other control-channel command) reuses this rather than opening a new connection. */
     var commandChannel: DvripCommandChannel? = null
         private set
+
+    /** A fresh owned media socket reuses authentication and the session sequence. No login. */
+    fun recordingConnection(): com.voidnullvalue.icseelocal.recordings.RecordingConnection {
+        val session = checkNotNull(authenticatedSession) { "Camera session not ready" }
+        check(transport === session.transport && session.transport.isConnected &&
+            (state.value is ConnectionState.Authenticated || state.value is ConnectionState.Streaming)) { "Camera disconnected" }
+        val media = DvripTransport(host, port, sequence = sessionSequence,
+            incomingBufferFrames = 2, maxPayloadBytes = 256 * 1024)
+        return com.voidnullvalue.icseelocal.recordings.RecordingConnection(media,
+            DvripCommandChannel(media, session.sessionId, session.crypto), session.sessionId)
+    }
 
     private fun transition(to: ConnectionState) {
         val from = _state.value
@@ -145,6 +157,7 @@ class CameraSessionManager(
             // to distinguish the two phases yet, so Authenticating covers the whole call.
             transition(ConnectionState.Authenticating)
             val session = loginNegotiator.negotiate(t, credentials)
+            authenticatedSession = session
             val channel = DvripCommandChannel(t, session.sessionId, session.crypto)
             commandChannel = channel
             keepalive = KeepaliveTask(

@@ -10,7 +10,7 @@ package com.voidnullvalue.icseelocal.dvrip
  * Not thread-safe: callers must serialize access per socket (single reader
  * per connection).
  */
-class DvripFrameAssembler {
+class DvripFrameAssembler(private val maxPayloadBytes: Int = DvripHeader.MAX_PAYLOAD_LEN) {
     private var buffer: ByteArray = ByteArray(0)
 
     /** Number of bytes currently buffered waiting for more data (diagnostics only). */
@@ -30,6 +30,7 @@ class DvripFrameAssembler {
         var offset = 0
         while (buffer.size - offset >= DvripHeader.HEADER_LEN) {
             val header = DvripHeader.decode(buffer, offset)
+            if (header.payloadLength > maxPayloadBytes) throw DvripFramingException("payload exceeds connection budget")
             val frameEnd = offset + DvripHeader.HEADER_LEN + header.payloadLength
             if (frameEnd > buffer.size) break // payload not fully arrived yet
             val payload = buffer.copyOfRange(offset + DvripHeader.HEADER_LEN, frameEnd)

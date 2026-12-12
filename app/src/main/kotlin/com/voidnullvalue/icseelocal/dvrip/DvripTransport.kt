@@ -60,6 +60,8 @@ class DvripTransport(
      * continue it; defaults to a private counter for standalone use.
      */
     private val sequence: AtomicLong = AtomicLong(0),
+    private val incomingBufferFrames: Int = 256,
+    private val maxPayloadBytes: Int = DvripHeader.MAX_PAYLOAD_LEN,
 ) {
     private var socket: Socket? = null
     private val writeMutex = Mutex()
@@ -73,7 +75,7 @@ class DvripTransport(
 
     private val _incomingFrames = MutableSharedFlow<DvripFrame>(
         replay = 0,
-        extraBufferCapacity = 256,
+        extraBufferCapacity = incomingBufferFrames,
     )
     val incomingFrames: SharedFlow<DvripFrame> = _incomingFrames.asSharedFlow()
 
@@ -144,7 +146,7 @@ class DvripTransport(
      * idleness as failure. Connection liveness is the keepalive task's job.
      */
     private suspend fun receiveLoop(s: Socket) {
-        val assembler = DvripFrameAssembler()
+        val assembler = DvripFrameAssembler(maxPayloadBytes)
         val buf = ByteArray(65536)
         val input = s.getInputStream()
         while (kotlin.coroutines.coroutineContext.isActive && !closed.get()) {
