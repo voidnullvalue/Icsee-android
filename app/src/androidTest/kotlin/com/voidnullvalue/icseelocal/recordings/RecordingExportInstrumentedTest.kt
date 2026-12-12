@@ -145,6 +145,35 @@ class RecordingExportInstrumentedTest {
         }
     }
 
+    @Test
+    fun cancellingPublicationRemovesPendingGalleryEntry() {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 29)
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val source = java.io.File.createTempFile("cancel_publish_", ".mp4", app.cacheDir)
+        val name = "icsee_cancel_test_${System.nanoTime()}.mp4"
+        try {
+            source.writeBytes(ByteArray(256 * 1024))
+            var checks = 0
+            try {
+                com.voidnullvalue.icseelocal.video.RecordedVideoStore.save(app, source, name) {
+                    if (++checks >= 3) throw CancellationException("Synthetic cancellation")
+                }
+                fail("Publication should have been cancelled")
+            } catch (_: CancellationException) {}
+            app.contentResolver
+                .query(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(android.provider.MediaStore.Video.Media._ID),
+                    "${android.provider.MediaStore.Video.Media.DISPLAY_NAME} = ?",
+                    arrayOf(name),
+                    null,
+                )!!
+                .use { assertEquals(0, it.count) }
+        } finally {
+            source.delete()
+        }
+    }
+
     private fun read(socket: Socket): DvripFrame {
         val input = java.io.DataInputStream(socket.getInputStream())
         val raw = ByteArray(20)

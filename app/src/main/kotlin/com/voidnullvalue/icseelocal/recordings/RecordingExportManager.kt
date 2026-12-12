@@ -93,6 +93,7 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
             val muxer = IncrementalRecordingMuxer(file)
             var bytes = 0L
             var lastPosition: MediaPosition? = null
+            var audioEnd: LocalDateTime? = null
             val demuxer = XmMediaDemuxer { unit ->
                 when (unit) {
                     is XmMediaUnit.Video -> {
@@ -110,14 +111,26 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
                         }
                     }
                     is XmMediaUnit.Alaw -> {
-                        if (coverage.first != null && !coverage.satisfied) {
-                            val pts =
-                                Duration.between(
-                                        coverage.first,
-                                        lastPosition?.time ?: coverage.first,
-                                    )
-                                    .toNanos() / 1000
-                            muxer.audio(unit.bytes, pts)
+                        val first = coverage.first
+                        if (first != null) {
+                            val startOfAudio = audioEnd ?: maxOf(first, lastPosition?.time ?: first)
+                            val allowed =
+                                if (startOfAudio < end)
+                                    minOf(
+                                            unit.bytes.size.toLong(),
+                                            Duration.between(startOfAudio, end).toNanos() / 125_000,
+                                        )
+                                        .toInt()
+                                else 0
+                            if (allowed > 0) {
+                                val pts = Duration.between(first, startOfAudio).toNanos() / 1000
+                                muxer.audio(
+                                    if (allowed == unit.bytes.size) unit.bytes
+                                    else unit.bytes.copyOf(allowed),
+                                    pts,
+                                )
+                                audioEnd = startOfAudio.plusNanos(allowed * 125_000L)
+                            }
                         }
                     }
                     XmMediaUnit.UnsupportedAudio ->
@@ -140,7 +153,7 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
                             "Insufficient storage during export"
                         }
                         demuxer.feed(chunk)
-                        !coverage.satisfied
+                        !coverage.satisfied || (audioEnd?.let { it < end } == true)
                     }
                 // Natural EOS is sufficient for a whole-file export only when its
                 // last frame actually reaches the requested end within one second.

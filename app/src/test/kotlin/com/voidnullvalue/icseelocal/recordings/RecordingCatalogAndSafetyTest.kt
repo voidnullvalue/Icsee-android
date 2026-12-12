@@ -16,6 +16,59 @@ class RecordingCatalogAndSafetyTest {
     }
 
     @Test
+    fun selectedPageIsAvailableBeforeOtherQueriesFinish() = runTest {
+        var available = false
+        val day = LocalDate.parse("2026-12-01")
+        val repo = RecordingRepository { _, begin, _, type ->
+            if (begin.startsWith(day.toString()) && type == "h265") assertTrue(available)
+            val items =
+                if (begin.startsWith(day.toString()) && type == "h264")
+                    listOf(entry("2026-12-01 12:00:00", "2026-12-01 13:00:00"))
+                else emptyList()
+            buildJsonObject {
+                    put("Ret", 100)
+                    put("OPFileQuery", JsonArray(items))
+                }
+                .toString()
+        }
+        repo.day(
+            "camera",
+            0,
+            day,
+            onPartial = { if (it.timeline.segments.isNotEmpty()) available = true },
+        )
+        assertTrue(available)
+    }
+
+    @Test
+    fun maliciousMetadataCannotGrowCatalogWithoutBound() = runTest {
+        var calls = 0
+        val day = LocalDate.parse("2026-12-01")
+        val repo = RecordingRepository { _, begin, _, _ ->
+            calls++
+            val start = cameraTime(begin)!!
+            val items =
+                (1..64).map { offset ->
+                    val time = start.plusSeconds(offset.toLong())
+                    entry(
+                        time.wireTime(),
+                        time.plusSeconds(1).wireTime(),
+                        "/" + "x".repeat(4000) + time.toLocalTime(),
+                    )
+                }
+            buildJsonObject {
+                    put("Ret", 100)
+                    put("OPFileQuery", JsonArray(items))
+                }
+                .toString()
+        }
+        val result = repo.day("camera", 0, day)
+        assertFalse(result.complete)
+        assertTrue(result.problems.any { "budget" in it })
+        assertTrue(calls < 20)
+    }
+
+    @Test
     fun mixedCodecsUnsortedPagesAndRepeatedCursorsRemainExplicitlyPartial() = runTest {
         val day = LocalDate.parse("2026-12-01")
         val entries =
@@ -35,9 +88,9 @@ class RecordingCatalogAndSafetyTest {
                     else listOf(entry("2026-12-01 03:00:00", "2026-12-01 04:00:00", "/hevc"))
                 else emptyList()
             buildJsonObject {
-                    put("Ret", 100)
-                    put("OPFileQuery", JsonArray(page))
-                }
+                put("Ret", 100)
+                put("OPFileQuery", JsonArray(page))
+            }
                 .toString()
         }
         val result = repository.day("camera", 0, day)
@@ -52,9 +105,9 @@ class RecordingCatalogAndSafetyTest {
         val data = entry("2026-11-30 23:50:00", "2026-12-01 00:10:00")
         val repo = RecordingRepository { _, _, _, _ ->
             buildJsonObject {
-                    put("Ret", 100)
-                    put("OPFileQuery", JsonArray(listOf(data)))
-                }
+                put("Ret", 100)
+                put("OPFileQuery", JsonArray(listOf(data)))
+            }
                 .toString()
         }
         val one = repo.day("camera", 0, LocalDate.parse("2026-12-01")).timeline.segments.single()

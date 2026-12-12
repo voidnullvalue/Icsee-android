@@ -52,6 +52,19 @@ class RecordingViewModel(application: Application) :
     private var focused = false
     private var job: Job? = null
     private var exportJob: Job? = null
+    private val exportDirectory =
+        File(application.cacheDir, "recordings-v2/exports").also { directory ->
+            directory.mkdirs()
+            val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            directory
+                .listFiles()
+                ?.filter {
+                    it.isFile &&
+                        it.name.startsWith("recording_export_") &&
+                        it.lastModified() < cutoff
+                }
+                ?.forEach { it.delete() }
+        }
     private val rpcMutex = Mutex()
     private val _state = MutableStateFlow(RecordingUiState())
     val state = _state.asStateFlow()
@@ -329,7 +342,7 @@ class RecordingViewModel(application: Application) :
                         File.createTempFile(
                             "recording_export_",
                             ".mp4",
-                            getApplication<Application>().cacheDir,
+                            exportDirectory,
                         )
                     temporary += file
                     val manager = RecordingExportManager { ready().recordingConnection() }
@@ -355,7 +368,10 @@ class RecordingViewModel(application: Application) :
                         "icsee_ch${_state.value.channel}_${result.actualBegin.wireTime().replace(Regex("[^0-9]"),"")}_${i}.mp4"
                     val saved =
                         withContext(Dispatchers.IO) {
-                            RecordedVideoStore.save(app, result.file, name)
+                            val publicationContext = currentCoroutineContext()
+                            RecordedVideoStore.save(app, result.file, name) {
+                                publicationContext.ensureActive()
+                            }
                         }
                     check(saved is SavedVideo.Success) { (saved as SavedVideo.Failure).reason }
                 }

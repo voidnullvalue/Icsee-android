@@ -173,7 +173,7 @@ class RecordingPlaybackController(
                                     _state.value =
                                         _state.value.copy(phase = PlaybackPhase.Buffering)
                                 Player.STATE_ENDED -> {
-                                    val next = timeline.next(time)
+                                    val next = timeline.next(segment.identity.end.minusNanos(1))
                                     // Continue only genuinely adjacent footage; gaps remain
                                     // visible.
                                     if (next != null && next.identity.begin == segment.identity.end)

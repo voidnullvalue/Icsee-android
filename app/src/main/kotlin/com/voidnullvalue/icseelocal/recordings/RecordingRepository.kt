@@ -38,9 +38,12 @@ class RecordingRepository(
             }
         val all = linkedMapOf<RecordingIdentity, RecordingSegment>()
         val problems = mutableListOf<String>()
+        var metadataBytes = 0L
+        var catalogFull = false
         // Include yesterday to retain a segment spanning midnight. Catalog types are
         // firmware labels, not necessarily the actual codec; query both and dedupe.
         for (date in listOf(day, day.minusDays(1))) for (type in listOf("h264", "h265")) {
+            if (catalogFull) continue
             var cursor = date.atStartOfDay()
             val end = date.plusDays(1).atStartOfDay().minusSeconds(1)
             var exhausted = false
@@ -59,12 +62,36 @@ class RecordingRepository(
                 val parsed = entries.mapNotNull { parseSegment(camera, channel, it) }
                 if (parsed.size != entries.size) problems += "$date $type contains invalid metadata"
                 val previousSize = all.size
-                parsed.forEach { segment ->
+                for (segment in parsed) {
                     if (
                         segment.identity.end > day.atStartOfDay() &&
-                            segment.identity.begin < day.plusDays(1).atStartOfDay()
-                    )
+                            segment.identity.begin < day.plusDays(1).atStartOfDay() &&
+                            segment.identity !in all
+                    ) {
+                        val estimate =
+                            segment.identity.fileName.length * 2L +
+                                segment.identity.cameraId.length * 2L +
+                                640L
+                        if (metadataBytes + estimate > METADATA_BUDGET_BYTES) {
+                            problems += "Catalog metadata budget reached; results are partial"
+                            catalogFull = true
+                            break
+                        }
+                        metadataBytes += estimate
                         all[segment.identity] = segment
+                    }
+                }
+                if (date == day)
+                    onPartial(
+                        RecordingCatalog(
+                            RecordingTimeline(all.values.sortedBy { it.identity.begin }),
+                            false,
+                            problems.distinct(),
+                        )
+                    )
+                if (catalogFull) {
+                    exhausted = true
+                    break
                 }
                 if (entries.size < 64) {
                     exhausted = true
@@ -95,10 +122,25 @@ class RecordingRepository(
                 problems.isEmpty(),
                 problems.distinct(),
             )
-            .also { cache[key] = it }
+            .also {
+                cache[key] = it
+                while (
+                    cache.values.sumOf { catalog ->
+                        catalog.timeline.segments.sumOf { segment ->
+                            segment.identity.fileName.length * 2L +
+                                segment.identity.cameraId.length * 2L +
+                                640L
+                        }
+                    } > METADATA_BUDGET_BYTES
+                ) {
+                    cache.remove(cache.keys.first())
+                }
+            }
     }
 
     companion object {
+        private const val METADATA_BUDGET_BYTES = 8L * 1024 * 1024
+
         fun parseSegment(camera: String, channel: Int, value: JsonElement): RecordingSegment? =
             runCatching {
                 val obj = value.jsonObject
