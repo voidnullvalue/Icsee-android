@@ -1,0 +1,197 @@
+package com.voidnullvalue.icseelocal.recordings
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import java.time.Duration
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import kotlin.math.roundToLong
+
+/** Shared by live's Recordings tab and the full browser. */
+@UnstableApi
+@Composable
+fun RecordingBrowser(cameraId: String,channelIndex: Int,viewModel: RecordingViewModel,compact: Boolean=false) {
+    val catalog by viewModel.state.collectAsState()
+    val playback by viewModel.playback.state.collectAsState()
+    val engine by viewModel.playback.player.collectAsState()
+    val audio by viewModel.playback.audio.collectAsState()
+    DisposableEffect(cameraId,channelIndex) {
+        viewModel.enter(cameraId,channelIndex)
+        onDispose { viewModel.leave() }
+    }
+    var date by remember(catalog.day) { mutableStateOf(catalog.day?.toString().orEmpty()) }
+    var jump by remember { mutableStateOf("12:00:00") }
+    var formError by remember { mutableStateOf<String?>(null) }
+    var fullscreen by remember { mutableStateOf(false) }
+    var exportDialog by remember { mutableStateOf(false) }
+    val selected=playback.actual ?: playback.requested ?: catalog.timeline.segments.lastOrNull()?.identity?.begin
+    @Composable fun Surface(modifier: Modifier) {
+        Box(modifier.background(Color.Black),contentAlignment=Alignment.Center) {
+            AndroidView(factory={ ctx -> PlayerView(ctx).apply { useController=false;keepScreenOn=true } },
+                update={ it.player=engine },modifier=Modifier.fillMaxSize())
+            if(playback.phase in setOf(PlaybackPhase.Connecting,PlaybackPhase.Buffering,PlaybackPhase.Seeking,PlaybackPhase.Reconnecting)) CircularProgressIndicator()
+            if(engine==null) Text(playback.error ?: playback.phase.name,color=Color.White,modifier=Modifier.padding(16.dp))
+        }
+    }
+    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        Text("Channel ${catalog.channel+1} · camera-local recording time",style=MaterialTheme.typography.labelMedium)
+        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value=date,onValueChange={ date=it },label={ Text("Date (YYYY-MM-DD)") },singleLine=true,modifier=Modifier.weight(1f))
+            Button(onClick={ val parsed=runCatching { LocalDate.parse(date) }.getOrNull();if(parsed!=null) { formError=null;viewModel.selectDay(parsed) } else formError="Enter a valid date" }) { Text("Open") }
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick={ catalog.day?.let { viewModel.selectDay(it.minusDays(1)) } }) { Text("Previous day") }
+            TextButton(onClick={ catalog.day?.let { viewModel.selectDay(it.plusDays(1)) } }) { Text("Next day") }
+            TextButton(onClick={ catalog.day?.let { viewModel.selectDay(it,true) } }) { Text("Refresh") }
+        }
+        catalog.bounds?.let { Text("Storage span: ${it.first} – ${it.second}",style=MaterialTheme.typography.bodySmall) }
+        if(catalog.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        catalog.message?.let { Text(it,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall) }
+        if(!fullscreen) Surface(Modifier.fillMaxWidth().height(if(compact) 180.dp else 240.dp))
+        Text(selected?.wireTime() ?: "Select recorded time",style=MaterialTheme.typography.titleMedium)
+        Text("${playback.phase} · ${playback.confidence.name.lowercase().replace('_',' ')} · $audio",style=MaterialTheme.typography.bodySmall)
+        playback.error?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+        Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick={ viewModel.playback.jump(-10) }) { Text("−10s") }
+            Button(onClick={ if(playback.phase==PlaybackPhase.Playing || playback.phase==PlaybackPhase.Buffering) viewModel.playback.pause() else if(playback.phase==PlaybackPhase.Idle) viewModel.playback.latest() else viewModel.playback.resume() }) {
+                Text(if(playback.phase==PlaybackPhase.Playing || playback.phase==PlaybackPhase.Buffering) "Pause" else "Play")
+            }
+            TextButton(onClick={ viewModel.playback.jump(10) }) { Text("+10s") }
+            TextButton(onClick={ fullscreen=true }) { Text("Fullscreen") }
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick={ viewModel.playback.latest() }) { Text("Latest") }
+            TextButton(onClick={ viewModel.playback.retry() }) { Text("Retry") }
+            TextButton(onClick={ viewModel.reconnect() }) { Text("Reconnect") }
+        }
+        if(playback.phase==PlaybackPhase.Error) TextButton(onClick={ viewModel.playback.useDownloadTransport() }) { Text("Try progressive download playback") }
+        if(playback.phase==PlaybackPhase.NoFootage) Button(onClick={ viewModel.playback.nextFootage() }) { Text("Next available footage") }
+        var speed by remember { mutableFloatStateOf(1f) }
+        var volume by remember { mutableFloatStateOf(1f) }
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            TextButton(onClick={ speed=when(speed) { .5f -> 1f;1f -> 2f;2f -> 4f;else -> .5f };viewModel.playback.setSpeed(speed) }) { Text("${speed}×") }
+            TextButton(onClick={ volume=if(volume>0) 0f else 1f;viewModel.playback.setVolume(volume) }) { Text(if(volume==0f) "Unmute" else "Mute") }
+            Slider(value=volume,onValueChange={ volume=it;viewModel.playback.setVolume(it) },modifier=Modifier.weight(1f))
+        }
+        catalog.day?.let { day ->
+            RecordingTimelineView(day,catalog.timeline,selected,viewModel::seek)
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
+                OutlinedTextField(value=jump,onValueChange={ jump=it },label={ Text("Jump (HH:mm:ss)") },singleLine=true,modifier=Modifier.weight(1f))
+                Button(onClick={ val time=runCatching { LocalTime.parse(jump) }.getOrNull();if(time!=null) { formError=null;viewModel.seek(day.atTime(time)) } else formError="Enter a valid recording time" }) { Text("Go") }
+            }
+        }
+        formError?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+        if(catalog.timeline.events.isEmpty()) Text("Detailed activity indexing unavailable. Bars show known recording intervals.",style=MaterialTheme.typography.bodySmall)
+        else {
+            Row {
+                TextButton(onClick={ selected?.let { t -> catalog.timeline.events.lastOrNull { it.begin<t }?.let { viewModel.seek(it.begin) } } }) { Text("Previous activity") }
+                TextButton(onClick={ selected?.let { t -> catalog.timeline.events.firstOrNull { it.begin>t }?.let { viewModel.seek(it.begin) } } }) { Text("Next activity") }
+            }
+        }
+        Button(onClick={ exportDialog=true },enabled=selected!=null && !catalog.exportRunning) { Text("Export…") }
+        if(catalog.exportRunning) {
+            Text("Export: ${catalog.exportBytes/1024} KiB received")
+            OutlinedButton(onClick=viewModel::cancelExport) { Text("Cancel export") }
+        }
+        catalog.exportMessage?.let { Text(it,style=MaterialTheme.typography.bodySmall) }
+        Text("${viewModel.playback.transport} · ${playback.bytes/1024} KiB · first frame ${playback.firstFrameMs?.let { "${it}ms" } ?: "pending"}",style=MaterialTheme.typography.labelSmall)
+    }
+    if(fullscreen) Dialog(onDismissRequest={ fullscreen=false },properties=DialogProperties(usePlatformDefaultWidth=false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            Surface(Modifier.fillMaxSize())
+            Button(onClick={ fullscreen=false },modifier=Modifier.align(Alignment.TopEnd).padding(12.dp)) { Text("Close fullscreen") }
+        }
+    }
+    if(exportDialog && selected!=null) RecordingExportDialog(selected!!,catalog.timeline,onDismiss={ exportDialog=false },onExport={ a,b -> exportDialog=false;viewModel.export(a,b) })
+}
+
+@Composable
+fun RecordingTimelineView(day: LocalDate,timeline: RecordingTimeline,position: LocalDateTime?,onSeek: (LocalDateTime)->Unit) {
+    var span by remember(day) { mutableFloatStateOf(86400f) }
+    var center by remember(day) { mutableFloatStateOf(43200f) }
+    var scrub by remember(day) { mutableStateOf<LocalDateTime?>(null) }
+    val midnight=day.atStartOfDay()
+    fun seconds(time: LocalDateTime)=Duration.between(midnight,time).toMillis()/1000f
+    fun time(value: Float)=midnight.plusSeconds(value.coerceIn(0f,86399f).roundToLong())
+    val shown=scrub ?: position
+    Column {
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text("Recorded availability",modifier=Modifier.weight(1f))
+            TextButton(onClick={ span=86400f;center=43200f }) { Text("24h") }
+            TextButton(onClick={ center=shown?.let(::seconds) ?: center;span=(span/4).coerceAtLeast(30f) }) { Text("Zoom +") }
+            TextButton(onClick={ span=(span*4).coerceAtMost(86400f) }) { Text("Zoom −") }
+        }
+        Text("${time(center-span/2).toLocalTime()} — ${time(center+span/2).toLocalTime()} · tap or drag to seek",style=MaterialTheme.typography.bodySmall)
+        Canvas(Modifier.fillMaxWidth().height(64.dp).background(Color(0xFF222222))
+            .pointerInput(day,span,center) {
+                detectTapGestures { p -> val target=time(center-span/2+p.x/size.width*span);scrub=target;onSeek(target) }
+            }.pointerInput(day,span) {
+                detectDragGestures(onDragEnd={ scrub?.let(onSeek) },onDragCancel={ scrub=null }) { change,drag ->
+                    change.consume();center=(center-drag.x/size.width*span).coerceIn(0f,86400f);scrub=time(center)
+                }
+            }.pointerInput(day,span,center) {
+                detectTransformGestures { centroid,pan,zoom,_ ->
+                    val anchor=center-span/2+centroid.x/size.width*span
+                    val next=(span/zoom).coerceIn(30f,86400f)
+                    center=(anchor+(0.5f-centroid.x/size.width)*next-pan.x/size.width*next).coerceIn(0f,86400f);span=next
+                }
+            }) {
+            fun x(t: LocalDateTime)=(seconds(t)-center+span/2)/span*size.width
+            for(segment in timeline.segments) {
+                val left=x(segment.identity.begin).coerceIn(0f,size.width)
+                val right=x(segment.identity.end).coerceIn(0f,size.width)
+                if(right>left) drawRect(Color(0xFF38BDF8),Offset(left,16f),Size(right-left,size.height-32f))
+            }
+            for(event in timeline.events) {
+                val left=x(event.begin).coerceIn(0f,size.width);val right=x(event.end).coerceIn(0f,size.width)
+                if(right>left) drawRect(Color(0xFF22C55E),Offset(left,16f),Size(right-left,size.height-32f))
+            }
+            shown?.let { drawLine(Color.White,Offset(x(it),0f),Offset(x(it),size.height),3f) }
+            if(scrub!=null) drawLine(Color.Yellow,Offset(size.width/2,0f),Offset(size.width/2,size.height),2f)
+        }
+        scrub?.let { Text("Selected ${it.wireTime()}",style=MaterialTheme.typography.bodySmall) }
+    }
+}
+
+@Composable
+private fun RecordingExportDialog(selected: LocalDateTime,timeline: RecordingTimeline,onDismiss: ()->Unit,onExport: (LocalDateTime,LocalDateTime)->Unit) {
+    var beginText by remember { mutableStateOf(selected.wireTime()) }
+    var endText by remember { mutableStateOf(selected.plusSeconds(30).wireTime()) }
+    val begin=cameraTime(beginText);val end=cameraTime(endText)
+    val seconds=if(begin!=null && end!=null) Duration.between(begin,end).seconds else -1L
+    val estimate=if(begin!=null && end!=null) timeline.segments.filter { it.identity.end>begin && it.identity.begin<end }.let { segments ->
+        if(segments.isNotEmpty() && segments.all { it.bytes!=null }) segments.sumOf { segment ->
+            val overlap=Duration.between(maxOf(begin,segment.identity.begin),minOf(end,segment.identity.end)).seconds
+            segment.bytes!!.toDouble()*overlap/Duration.between(segment.identity.begin,segment.identity.end).seconds
+        }.toLong() else null
+    } else null
+    AlertDialog(onDismissRequest=onDismiss,title={ Text("Export recording interval") },text={
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            Text("Camera-local time; keyframe alignment may add or omit up to 5 seconds. Recording boundaries produce separate MP4 files.")
+            OutlinedTextField(value=beginText,onValueChange={ beginText=it },label={ Text("Begin YYYY-MM-DD HH:mm:ss") })
+            OutlinedTextField(value=endText,onValueChange={ endText=it },label={ Text("End YYYY-MM-DD HH:mm:ss") })
+            Text("Duration: ${if(seconds>0) "${seconds}s" else "invalid"}")
+            estimate?.let { Text("Estimated transfer: ${it/1024/1024} MiB (variable bitrate; not a known size)") }
+            TextButton(onClick={ timeline.at(selected)?.let { beginText=it.identity.begin.wireTime();endText=it.identity.end.wireTime() } }) { Text("Entire physical segment") }
+            timeline.events.firstOrNull { selected>=it.begin && selected<it.end }?.let { event ->
+                TextButton(onClick={ beginText=event.begin.wireTime();endText=event.end.wireTime() }) { Text("Selected activity event") }
+            }
+        }
+    },confirmButton={ Button(onClick={ onExport(begin!!,end!!) },enabled=seconds>0) { Text("Export") } },dismissButton={ TextButton(onClick=onDismiss) { Text("Cancel") } })
+}

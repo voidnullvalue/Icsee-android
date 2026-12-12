@@ -220,6 +220,7 @@ class MainActivity : ComponentActivity() {
                         onBack = { nav.pop() },
                     )
                     is Screen.PlaybackBrowser -> PlaybackBrowserScreen(
+                        cameraId = current.cameraId, channelIndex = current.channelIndex,
                         onBack = { nav.pop() },
                     )
                     is Screen.BlePairing -> BlePairingScreen(
