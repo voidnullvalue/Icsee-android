@@ -67,7 +67,13 @@ class RecordingPlaybackInstrumentedTest {
 
     @Test fun gapInsidePhysicalFileBecomesNoFootage() = playback(gap = true)
 
-    private fun playback(lateAudio: Boolean = false, gap: Boolean = false): Unit = runBlocking {
+    @Test fun pauseReleasesOldOperationAndResumeRendersAgain() = playback(lifecycle = true)
+
+    private fun playback(
+        lateAudio: Boolean = false,
+        gap: Boolean = false,
+        lifecycle: Boolean = false,
+    ): Unit = runBlocking {
         val fixture =
             instrumentation.context.assets.open("synthetic-18s.h264.xm").use { it.readBytes() }
         val media = syntheticScenario(fixture, lateAudio = lateAudio, gap = gap)
@@ -88,34 +94,37 @@ class RecordingPlaybackInstrumentedTest {
             server.soTimeout = 10000
             val camera =
                 async(Dispatchers.IO) {
-                    server.accept().use { client ->
-                        client.soTimeout = 15000
-                        fun send(id: Int, bytes: ByteArray) {
-                            client
-                                .getOutputStream()
-                                .write(DvripFrame.of(1u, 1u, id, bytes).encode())
-                            client.getOutputStream().flush()
-                        }
-                        val ack = DvripPayloads.encodeJson("""{"Name":"OPPlayBack","Ret":100}""")
-                        read(client)
-                        send(1425, ack)
-                        read(client)
-                        send(1421, ack)
-                        runCatching {
-                            var offset = 0
-                            var prefixHeld = false
-                            while (offset < media.size) {
-                                val end = minOf(offset + 4096, media.size)
-                                send(1422, media.copyOfRange(offset, end))
-                                offset = end
-                                if (!prefixHeld && offset >= minOf(65536, media.size)) {
-                                    prefixHeld = true
-                                    withTimeout(15000) { firstRendered.await() }
-                                }
-                                Thread.sleep(1)
+                    repeat(if (lifecycle) 2 else 1) {
+                        server.accept().use { client ->
+                            client.soTimeout = 15000
+                            fun send(id: Int, bytes: ByteArray) {
+                                client
+                                    .getOutputStream()
+                                    .write(DvripFrame.of(1u, 1u, id, bytes).encode())
+                                client.getOutputStream().flush()
                             }
-                            // The operation stays open with no EOS until the test cancels.
+                            val ack =
+                                DvripPayloads.encodeJson("""{"Name":"OPPlayBack","Ret":100}""")
                             read(client)
+                            send(1425, ack)
+                            read(client)
+                            send(1421, ack)
+                            runCatching {
+                                var offset = 0
+                                var prefixHeld = false
+                                while (offset < media.size) {
+                                    val end = minOf(offset + 4096, media.size)
+                                    send(1422, media.copyOfRange(offset, end))
+                                    offset = end
+                                    if (!prefixHeld && offset >= minOf(65536, media.size)) {
+                                        prefixHeld = true
+                                        withTimeout(15000) { firstRendered.await() }
+                                    }
+                                    Thread.sleep(1)
+                                }
+                                // The operation stays open with no EOS until the test cancels.
+                                read(client)
+                            }
                         }
                     }
                 }
@@ -158,6 +167,27 @@ class RecordingPlaybackInstrumentedTest {
                     "Playback must not wait for the entire recording",
                     ready.bytes < media.size,
                 )
+                if (lifecycle) {
+                    instrumentation.runOnMainSync { controller.pause() }
+                    val paused = controller.state.value
+                    assertEquals(PlaybackPhase.Paused, paused.phase)
+                    assertNull(controller.player.value)
+                    delay(300)
+                    assertEquals(
+                        "Old operation changed paused state",
+                        paused,
+                        controller.state.value,
+                    )
+                    instrumentation.runOnMainSync { controller.resume() }
+                    val resumed =
+                        withTimeout(12000) {
+                            controller.state.first {
+                                it.phase == PlaybackPhase.Playing || it.phase == PlaybackPhase.Error
+                            }
+                        }
+                    assertEquals(resumed.error, PlaybackPhase.Playing, resumed.phase)
+                    assertTrue(resumed.operation > paused.operation)
+                }
                 if (gap) {
                     val missing =
                         withTimeout(5000) {

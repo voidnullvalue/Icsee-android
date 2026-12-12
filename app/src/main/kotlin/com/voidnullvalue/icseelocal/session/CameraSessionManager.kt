@@ -5,6 +5,9 @@ import com.voidnullvalue.icseelocal.diagnostics.CommandHistoryEntry
 import com.voidnullvalue.icseelocal.dvrip.DvripTransport
 import com.voidnullvalue.icseelocal.model.ConnectionState
 import com.voidnullvalue.icseelocal.model.ConnectionStateMachine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -116,6 +119,7 @@ class CameraSessionManager(
         keepalive?.stop()
         transport?.close()
         transport = null
+        authenticatedSession = null
         commandChannel = null
         recordingCommands = null
         if (ConnectionStateMachine.canTransition(_state.value, ConnectionState.Disconnected)) {
@@ -154,6 +158,7 @@ class CameraSessionManager(
         val t = DvripTransport(host, port, sequence = sessionSequence)
         try {
             t.connect()
+            currentCoroutineContext().ensureActive()
             transport = t
             transition(ConnectionState.NegotiatingCrypto)
             // negotiate() performs both crypto negotiation and credential submission in one
@@ -161,6 +166,7 @@ class CameraSessionManager(
             // to distinguish the two phases yet, so Authenticating covers the whole call.
             transition(ConnectionState.Authenticating)
             val session = loginNegotiator.negotiate(t, credentials)
+            currentCoroutineContext().ensureActive()
             authenticatedSession = session
             val channel = DvripCommandChannel(t, session.sessionId, session.crypto)
             commandChannel = channel
@@ -172,15 +178,19 @@ class CameraSessionManager(
                 // A dropped keepalive means the link is gone. Do NOT relogin -- tear
                 // down and report it, and let the user reconnect on purpose. See the
                 // class doc on why auto-reconnect was removed.
-                onFailure = { onConnectionLost("keepalive failed: ${it.message}") },
+                onFailure = { if (transport === t) onConnectionLost("keepalive failed: ${it.message}") },
             ).also { it.start(scope) }
             // Authenticated is an externally-observable StateFlow value. Publish
             // it only after the resources its contract promises are initialized;
             // collectors otherwise race this coroutine and can observe null
             // controlTransport/commandChannel values.
             transition(ConnectionState.Authenticated(session.sessionId, session.aliveIntervalSeconds))
+        } catch (e: CancellationException) {
+            t.close()
+            throw e
         } catch (e: Exception) {
             t.close()
+            currentCoroutineContext().ensureActive()
             transport = null
             history.add(
                 CommandHistoryEntry(
@@ -204,6 +214,7 @@ class CameraSessionManager(
         keepalive?.stop()
         transport?.close()
         transport = null
+        authenticatedSession = null
         commandChannel = null
         recordingCommands = null
         val failed = ConnectionState.Failed("Connection to the camera was lost ($reason). Tap Reconnect.")

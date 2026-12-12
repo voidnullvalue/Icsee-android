@@ -17,6 +17,31 @@ import java.net.ServerSocket
 
 class CameraSessionManagerTest {
 
+    @Test
+    fun `cancelled authentication cannot overwrite disconnected state`() = runBlocking {
+        ServerSocket(0).use { server ->
+            val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val cancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val negotiator = object : LoginNegotiator {
+                override suspend fun negotiate(transport: com.voidnullvalue.icseelocal.dvrip.DvripTransport, credentials: CameraCredentials): AuthenticatedSession {
+                    entered.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() }
+                    finally { cancelled.complete(Unit) }
+                }
+            }
+            val manager = CameraSessionManager("127.0.0.1", server.localPort, negotiator)
+            try {
+                manager.connect(CameraCredentials("user", "pass"))
+                withTimeout(5000) { entered.await() }
+                manager.disconnect()
+                withTimeout(5000) { cancelled.await() }
+                assertEquals(ConnectionState.Disconnected, manager.state.value)
+                assertEquals(null, manager.commandChannel)
+                assertEquals(null, manager.recordingCommands)
+            } finally { manager.shutdown() }
+        }
+    }
+
     // Real message 1001 response from a live successful login on 2026-07-01 (see PROTOCOL_NOTES.md).
     private val realLoginResponseJson = """{ "AdminToken" : "7H3fdUf0w+I+GiJs8U1/m8neYIGD4XRktHu4j0Leqcg=", """ +
         """"AliveInterval" : 30, "ChannelNum" : 1, "DeviceType " : "IPC", "ExtraChannel" : 0, "Ret" : 100, "SessionID" : "0x0000001d" }"""
