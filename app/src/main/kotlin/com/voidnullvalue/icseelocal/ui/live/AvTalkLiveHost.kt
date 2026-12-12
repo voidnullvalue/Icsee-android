@@ -74,6 +74,7 @@ import com.voidnullvalue.icseelocal.ui.devicemanagement.DeviceManagementViewMode
 @Composable
 fun LiveControlWithAvTalk(
     cameraId: String,
+    channelIndex: Int = 0,
     onOpenDiagnostics: () -> Unit,
     onOpenDeviceManagement: () -> Unit,
     onOpenImageSettings: () -> Unit,
@@ -88,6 +89,7 @@ fun LiveControlWithAvTalk(
 
     LiveControlScreen(
         cameraId = cameraId,
+        channelIndex = channelIndex,
         onOpenDiagnostics = onOpenDiagnostics,
         onOpenDeviceManagement = onOpenDeviceManagement,
         onOpenImageSettings = onOpenImageSettings,

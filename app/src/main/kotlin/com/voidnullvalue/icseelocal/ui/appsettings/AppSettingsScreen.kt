@@ -100,12 +100,12 @@ private fun CameraClockControls(
     val selected = cameras.firstOrNull { it.id == selectedId }
     Column(horizontalAlignment = Alignment.End) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = { menuOpen = true }, enabled = cameras.isNotEmpty()) {
+            OutlinedButton(onClick = { menuOpen = true }, enabled = !busy && cameras.isNotEmpty()) {
                 Text(selected?.displayName ?: "Camera")
             }
             Button(
                 onClick = onSet,
-                enabled = !busy && selectedId != null,
+                enabled = !busy && selected != null,
                 modifier = Modifier.padding(start = 8.dp),
             ) {
                 Text(if (busy) "Setting…" else "Set clock")

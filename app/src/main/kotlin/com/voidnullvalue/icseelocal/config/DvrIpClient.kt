@@ -233,7 +233,8 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         }
     }
 
-    /** One CONFIG_GET round-trip; returns the response payload text or null. */    private fun configGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
+    /** One CONFIG_GET round-trip; returns the response payload text or null. */
+    private fun configGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
         val queryJson = JSONObject().apply {
             put("Name", name)
             put("SessionID", sessionIdStr)
@@ -243,12 +244,11 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         )
         socket.getOutputStream().flush()
         val frame = decodeFrame(socket) ?: return null
-        // Raw payload on untested firmware is exactly what extends the parser
-        // next time (adb logcat -s DvrIpClient).
-        Log.d(TAG, "$name response (msgId=${frame.msgId}): ${frame.payload.take(500)}")
+        // Configuration responses can contain private device data. Do not log payloads.
         // CONFIG_GET_RESPONSE is 1043; anything else (e.g. an error frame) is not a config body.
         if (frame.msgId != MSG_CONFIG_GET_RESPONSE) return null
-        return frame.payload
+        val response = JSONObject(frame.payload)
+        return frame.payload.takeIf { response.optString("Name") == name && response.optInt("Ret", -1) == 100 }
     }
 
     /** One INFO_GET round-trip; returns the response payload text or null. */
@@ -263,7 +263,8 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         socket.getOutputStream().flush()
         val frame = decodeFrame(socket) ?: return null
         if (frame.msgId != MSG_INFO_GET_RESPONSE) return null
-        return frame.payload
+        val response = JSONObject(frame.payload)
+        return frame.payload.takeIf { response.optString("Name") == name && response.optInt("Ret", -1) == 100 }
     }
 
     /**
@@ -344,17 +345,19 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
     private data class DvrFrame(val msgId: Int, val payload: String)
 
     private fun decodeFrame(socket: Socket): DvrFrame? {
+        val input = java.io.DataInputStream(socket.getInputStream())
         val header = ByteArray(20)
-        if (socket.getInputStream().read(header) != 20) return null
+        try { input.readFully(header) } catch (_: java.io.EOFException) { return null }
+        if (header[0] != 0xFF.toByte()) return null
 
         val buffer = ByteBuffer.wrap(header).apply { order(ByteOrder.LITTLE_ENDIAN) }
         buffer.position(14) // Skip to msgId (offset 14-15)
         val msgId = buffer.short.toInt() and 0xFFFF
         val payloadLen = buffer.int
 
+        if (payloadLen !in 0..com.voidnullvalue.icseelocal.dvrip.DvripHeader.MAX_PAYLOAD_LEN) return null
         val payload = ByteArray(payloadLen)
-        val read = socket.getInputStream().read(payload)
-        if (read != payloadLen) return null
+        try { input.readFully(payload) } catch (_: java.io.EOFException) { return null }
 
         return DvrFrame(msgId, String(payload.dropLastWhile { it == 0.toByte() }.toByteArray()))
     }

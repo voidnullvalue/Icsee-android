@@ -185,6 +185,18 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     // The coroutine observing the shared manager's state. Held so it can be cancelled
     // when we release the session (on re-load or navigation away).
     private var stateJob: Job? = null
+    private var loadJob: Job? = null
+    private var recordingsJob: Job? = null
+    private var requestedCameraId: String? = null
+    private var requestedChannelIndex = 0
+    private var focusGeneration = 0
+    private fun cancelFocusWork() {
+        focusGeneration++
+        loadJob?.cancel()
+        recordingsJob?.cancel()
+        thumbPrefetchJob?.cancel()
+        streamPlayJob?.cancel()
+    }
 
     // The camera we currently hold a registry acquire for (null = not holding).
     // Makes releaseSession idempotent so leaveFocus and onStop can't double-release.
@@ -251,21 +263,27 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      */
     fun leaveFocus() {
         inFocus = false
+        cancelFocusWork()
         releaseSession()
     }
 
     fun load(cameraId: String, channelIndex: Int = 0) {
-        viewModelScope.launch {
+        if (requestedCameraId == cameraId && requestedChannelIndex == channelIndex &&
+            (held?.id == cameraId || loadJob?.isActive == true)) return
+        cancelFocusWork()
+        requestedCameraId = cameraId
+        requestedChannelIndex = channelIndex
+        val generation = focusGeneration
+        releaseSession()
+        _state.value = DeviceManagementUiState()
+        camera = null
+        credentials = null
+        loadJob = viewModelScope.launch {
             val found = store.cameras.first().firstOrNull { it.id == cameraId } ?: return@launch
-
-            // Release any previously-held camera before acquiring the new one.
-            releaseSession()
-
-            // Channel override for multi-channel devices: recording queries are
-            // per channel (see loadAllRecordings and the clip download paths).
+            val creds = store.credentialsFor(cameraId) ?: CameraCredentials("", "")
+            if (generation != focusGeneration) return@launch
             activeChannelIndex = channelIndex
             camera = found
-            val creds = store.credentialsFor(cameraId) ?: CameraCredentials("", "")
             credentials = creds
             acquireSession(found, creds)
         }
@@ -318,14 +336,14 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         // App backgrounded: release our registry ref. Live does the same; both
         // re-acquire on onStart while still inFocus. Deliberately NOT clearing
         // inFocus so onStart knows to come back.
+        cancelFocusWork()
         releaseSession()
     }
 
     override fun onStart(owner: LifecycleOwner) {
         if (!inFocus || held != null) return
-        val found = camera ?: return
-        val creds = credentials ?: return
-        acquireSession(found, creds)
+        val id = requestedCameraId ?: return
+        load(id, requestedChannelIndex)
     }
 
     /**
@@ -707,7 +725,9 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * merge. Live-confirmed 2026-07-09.
      */
     fun loadAllRecordings() {
-        viewModelScope.launch {
+        recordingsJob?.cancel()
+        val generation = focusGeneration
+        recordingsJob = viewModelScope.launch {
             _state.value = _state.value.copy(recordingsQuerying = true, recordings = null, errorMessage = null)
             runCatching {
                 // Cold open (recordings straight from the swipe pager): the
@@ -735,6 +755,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                         _state.value = _state.value.copy(recordingsQuerying = false, errorMessage = "Couldn't reach camera.")
                         return@launch
                     }
+                if (generation != focusGeneration) return@launch
                 val ch = focusedChannel
                 val storageJson = "{\"Name\":\"StorageInfo\",\"StorageInfo\":{},\"SessionID\":\"0x%08x\"}".format(sid.toLong())
                 val storageText = sendAndAwait(transport, channel, DvripMessageIds.INFO_GET, DvripMessageIds.INFO_GET_RESPONSE, storageJson)
@@ -756,6 +777,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                         thumbPath = hit?.thumbPath?.takeIf { path -> File(path).exists() },
                     )
                 }
+                if (generation != focusGeneration) return@launch
                 val dayKeys = merged.map { it.dayKey }.distinct().sortedDescending()
                 val selected = _state.value.selectedRecordingDay?.takeIf { it in dayKeys } ?: dayKeys.firstOrNull()
                 val diag = when {
@@ -770,8 +792,11 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     errorMessage = diag,
                 )
                 prefetchThumbsForDay(selected)
-            }.onFailure { _state.value = _state.value.copy(errorMessage = it.message ?: "Query failed", recordings = emptyList()) }
-            _state.value = _state.value.copy(recordingsQuerying = false)
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                if (generation == focusGeneration) _state.value = _state.value.copy(errorMessage = it.message ?: "Query failed", recordings = emptyList())
+            }
+            if (generation == focusGeneration) _state.value = _state.value.copy(recordingsQuerying = false)
         }
     }
 
@@ -1451,7 +1476,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                             recordings = updated,
                             savedVideoUri = saved.uri,
                             savedVideoLabel = saved.label,
-                            statusMessage = "Saved to ${saved.label}",
+                            statusMessage = "Saved to ${saved.label}" + if (RecordedClipExporter.dropsAudio(clip.beginTime, clip.endTime, RecordedClipExporter.parseFileLengthKb(clip.sizeText))) " (video only)" else "",
                         )
                     }
                     is SavedVideo.Failure -> _state.value = _state.value.copy(errorMessage = saved.reason)
@@ -1501,6 +1526,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
 
     override fun onCleared() {
         ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
+        cancelFocusWork()
         releaseSession()
     }
 }

@@ -185,18 +185,23 @@ internal class StreamingClipMuxer(
         // H.264 parameter sets can only be recognized by bytes that are not
         // valid HEVC NAL headers (the parser's own HEVC-then-AVC fallback
         // heuristic).
-        if (hevcType !in 0..40) {
+        if ((!started || !hevc) && hevcType !in 0..40) {
             when (avcType) {
                 7 -> { avcSps = nal; return }
                 8 -> { avcPps = nal; return }
             }
         }
-        when (hevcType) {
-            32 -> { vps = nal; return }
-            33 -> { sps = nal; return }
-            34 -> { pps = nal; return }
+        val useAvc = if (started) !hevc else avcSps != null && avcPps != null && sps == null
+        if (useAvc) {
+            if (avcType !in 1..5) return
+        } else {
+            when (hevcType) {
+                32 -> { vps = nal; return }
+                33 -> { sps = nal; return }
+                34 -> { pps = nal; return }
+            }
+            if (hevcType !in 0..31) return
         }
-        if (hevcType !in 0..31) return // non-VCL: wrapper/private/SEI — never a sample
         val mediaOffsetUs = mediaTime(byteOffset)
         if (mediaOffsetUs < trimStartUs || mediaOffsetUs >= trimEndUs) return // outside trim window
         if (started) {
@@ -251,15 +256,20 @@ internal class StreamingClipMuxer(
     private fun start(format: android.media.MediaFormat) {
         check(muxer == null) { "muxer already started" }
         val m = android.media.MediaMuxer(outFile.absolutePath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        videoIdx = m.addTrack(format)
-        m.start()
-        muxer = m
-        started = true
+        try {
+            videoIdx = m.addTrack(format)
+            m.start()
+            muxer = m
+            started = true
+        } catch (e: Exception) {
+            runCatching { m.release() }
+            throw e
+        }
     }
 
     private fun writeSample(nal: ByteArray, hevcType: Int, avcType: Int, mediaOffsetUs: Long) {
         val m = muxer ?: return
-        if (droppingRasl && hevcType in 8..9) return
+        if (hevc && droppingRasl && hevcType in 8..9) return
         droppingRasl = false
         val sample = ByteArray(4 + nal.size).also {
             it[0] = 0; it[1] = 0; it[2] = 0; it[3] = 1
@@ -272,7 +282,7 @@ internal class StreamingClipMuxer(
         info.set(0, sample.size, pts, if (key) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
         m.writeSampleData(videoIdx, java.nio.ByteBuffer.wrap(sample), info)
         // A mid-stream CRA/BLA re-arms the RASL drop (mirrors the counter).
-        if (hevc && hevcType != 19 && hevcType != 20) droppingRasl = true
+        if (hevc && hevcType in 16..21 && hevcType != 19 && hevcType != 20) droppingRasl = true
     }
 
     /** Stops the muxer. Throws when no clean random-access start was found. */

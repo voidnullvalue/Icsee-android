@@ -104,6 +104,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -164,6 +165,7 @@ private enum class LiveBottomTab { Controls, Recordings, Saved }
 @Composable
 fun LiveControlScreen(
     cameraId: String,
+    channelIndex: Int = 0,
     onOpenDiagnostics: () -> Unit,
     onOpenDeviceManagement: () -> Unit,
     onOpenImageSettings: () -> Unit,
@@ -223,16 +225,19 @@ fun LiveControlScreen(
     val currentEntry by viewModel.currentEntry.collectAsState()
     val entries = remember(cameras) { buildPagerEntries(cameras) }
     val pagerState = rememberPagerState(initialPage = 0) { entries.size }
-    val settledPage = pagerState.settledPage
-    LaunchedEffect(cameraId, entries.size) {
-        if (currentEntry != null || entries.isEmpty()) return@LaunchedEffect
-        val start = entries.indexOfFirst { it.camera.id == cameraId }
-        if (start >= 0 && pagerState.currentPage != start) pagerState.scrollToPage(start)
-    }
-    LaunchedEffect(settledPage, entries.size) {
-        val entry = entries.getOrNull(settledPage) ?: return@LaunchedEffect
-        // First load must target the nav camera; later loads follow swipes.
-        if (currentEntry != null || entry.camera.id == cameraId) viewModel.loadCamera(entry)
+    // Initialize the pager from navigation before observing page changes.
+    // A retained ViewModel from a different screen is not a selection.
+    LaunchedEffect(cameraId, channelIndex, entries) {
+        if (entries.isEmpty()) return@LaunchedEffect
+        val selected = currentEntry?.takeIf { it.camera.id == viewModel.currentCameraId }
+        val start = entries.indexOfFirst { it.camera.id == cameraId && it.channelIndex == channelIndex }
+        if (start < 0) return@LaunchedEffect
+        val current = entries.indexOfFirst { selected != null && it.camera.id == selected.camera.id && it.channelIndex == selected.channelIndex }
+        val initial = if (pagerState.currentPage == current && current >= 0) current else start
+        pagerState.scrollToPage(initial)
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            entries.getOrNull(page)?.let(viewModel::loadCamera)
+        }
     }
     val shownLabel = currentEntry?.label ?: camera?.displayName
 

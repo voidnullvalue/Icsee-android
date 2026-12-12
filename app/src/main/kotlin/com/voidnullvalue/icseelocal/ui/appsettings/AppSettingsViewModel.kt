@@ -60,7 +60,7 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun setCameraClock() {
         val s = _state.value
-        val camera = s.cameras.firstOrNull { it.id == s.selectedCameraId } ?: return
+        val camera = cameras.value.firstOrNull { it.id == s.selectedCameraId } ?: return
         if (s.clockBusy) return
         viewModelScope.launch {
             _state.value = s.copy(clockBusy = true, clockStatus = "Connecting to ${camera.host}…")

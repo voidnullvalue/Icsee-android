@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
                 data class Family(val cameraId: String, val channelIndex: Int)
                 val liveFamily: Family? = when (val s = screen) {
                     is Screen.LiveControl -> Family(s.cameraId, s.channelIndex)
-                    is Screen.Diagnostics -> Family(s.cameraId, 0)
+                    is Screen.Diagnostics -> Family(s.cameraId, s.channelIndex)
                     else -> null
                 }
                 val deviceManagementFamily: Family? = when (val s = screen) {
@@ -158,19 +158,28 @@ class MainActivity : ComponentActivity() {
                     )
                     is Screen.LiveControl -> LiveControlWithAvTalk(
                         cameraId = current.cameraId,
+                        channelIndex = current.channelIndex,
                         // Menu/navigation targets follow the camera the user has
                         // SWIPED to (viewModel state), not the nav stack's
                         // original camera — the pager changed it.
                         onOpenDiagnostics = {
-                            nav.push(Screen.Diagnostics(liveControlViewModel.currentCameraId ?: current.cameraId))
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            val channel = liveControlViewModel.currentChannelIndex
+                            nav.replaceTop(Screen.LiveControl(id, channel))
+                            nav.push(Screen.Diagnostics(id, channel))
                         },
                         onOpenDeviceManagement = {
-                            nav.push(Screen.DeviceManagement(liveControlViewModel.currentCameraId ?: current.cameraId))
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            nav.replaceTop(Screen.LiveControl(id, liveControlViewModel.currentChannelIndex))
+                            nav.push(Screen.DeviceManagement(id))
                         },
                         onOpenImageSettings = {
-                            nav.push(Screen.ImageSettings(liveControlViewModel.currentCameraId ?: current.cameraId))
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            nav.replaceTop(Screen.LiveControl(id, liveControlViewModel.currentChannelIndex))
+                            nav.push(Screen.ImageSettings(id))
                         },
                         onOpenMotionDetect = {
+                            nav.replaceTop(Screen.LiveControl(liveControlViewModel.currentCameraId ?: current.cameraId, liveControlViewModel.currentChannelIndex))
                             nav.push(
                                 Screen.ConfigEditor(
                                     liveControlViewModel.currentCameraId ?: current.cameraId,
@@ -180,6 +189,7 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         onOpenFullRecordings = {
+                            nav.replaceTop(Screen.LiveControl(liveControlViewModel.currentCameraId ?: current.cameraId, liveControlViewModel.currentChannelIndex))
                             nav.push(
                                 Screen.PlaybackBrowser(
                                     liveControlViewModel.currentCameraId ?: current.cameraId,

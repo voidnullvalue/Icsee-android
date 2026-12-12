@@ -8,7 +8,7 @@ sealed class Screen {
     data class CameraSettings(val cameraId: String?, val prefillBeacon: DiscoveryBeacon? = null, val prefillBle: BlePairedCamera? = null) : Screen()
     /** Full live control; [channelIndex] selects the device channel to open. */
     data class LiveControl(val cameraId: String, val channelIndex: Int = 0) : Screen()
-    data class Diagnostics(val cameraId: String) : Screen()
+    data class Diagnostics(val cameraId: String, val channelIndex: Int = 0) : Screen()
     data class DeviceManagement(val cameraId: String) : Screen()
     data class ConfigEditor(val cameraId: String, val configName: String, val label: String) : Screen()
     data class ImageSettings(val cameraId: String) : Screen()
