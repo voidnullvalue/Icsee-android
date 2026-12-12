@@ -33,10 +33,10 @@ class XmMediaDemuxer(private val emit: (XmMediaUnit) -> Unit) {
             val payload = pending.copyOfRange(offset + header, offset + header + length.toInt())
             when (marker) {
                 0xFC -> {
-                    codec = when (u(4)) { 2 -> RecordingCodec.AVC; 3 -> RecordingCodec.HEVC; else -> error("Unsupported recording video codec") }
-                    fps = u(5)
-                    width = u(6) * 8
-                    height = u(7) * 8
+                    codec = when (u(4) and 15) { 2 -> RecordingCodec.AVC; 3 -> RecordingCodec.HEVC; else -> error("Unsupported recording video codec") }
+                    fps = u(5) and 31
+                    width = (u(6) or ((u(4) and 0x30) shl 4)) * 8
+                    height = (u(7) or ((u(4) and 0xC0) shl 2)) * 8
                     require(fps in 1..120 && width in 8..8192 && height in 8..8192) { "Invalid XM video configuration" }
                     val time = unpackTime(le(8)) ?: error("Invalid XM recording timestamp")
                     emit(XmMediaUnit.Video(payload, codec!!, fps, width, height, time))

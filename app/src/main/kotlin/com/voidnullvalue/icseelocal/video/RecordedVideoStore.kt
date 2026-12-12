@@ -41,7 +41,7 @@ object RecordedVideoStore {
             ?: return SavedVideo.Failure("MediaStore insert failed")
         return try {
             resolver.openOutputStream(uri)?.use { out -> tempMp4.inputStream().use { it.copyTo(out) } }
-                ?: return SavedVideo.Failure("could not open output stream")
+                ?: throw java.io.IOException("could not open output stream")
             values.clear()
             values.put(MediaStore.Video.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -56,10 +56,13 @@ object RecordedVideoStore {
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), SUBDIR)
         if (!dir.exists() && !dir.mkdirs()) return SavedVideo.Failure("could not create $dir")
         val out = File(dir, displayName)
+        val pending = File.createTempFile(".pending_", ".mp4", dir)
         return try {
-            tempMp4.inputStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+            tempMp4.inputStream().use { input -> pending.outputStream().use { input.copyTo(it) } }
+            check(pending.renameTo(out)) { "Could not finalize saved video" }
             SavedVideo.Success(out.absolutePath, out.absolutePath)
         } catch (e: Exception) {
+            pending.delete()
             SavedVideo.Failure("save failed: ${e.message}")
         }
     }
