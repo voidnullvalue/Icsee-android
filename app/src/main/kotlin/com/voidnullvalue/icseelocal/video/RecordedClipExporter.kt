@@ -5,12 +5,17 @@ import com.voidnullvalue.icseelocal.dvrip.DvripTransport
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.takeWhile
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.selects.onTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -36,7 +41,7 @@ class RecordedClipExporter(
 ) {
     private fun sidHex() = "0x%08x".format(sessionId.toLong())
 
-    private fun body(action: String, fileName: String, begin: String, end: String): String =
+    private fun body(action: String, fileName: String, begin: String, end: String, playMode: String = "ByName"): String =
         Json.encodeToString(
             kotlinx.serialization.json.JsonObject.serializer(),
             buildJsonObject {
@@ -46,8 +51,8 @@ class RecordedClipExporter(
                     put("StartTime", begin)
                     put("EndTime", end)
                     put("Parameter", buildJsonObject {
-                        put("PlayMode", "ByName")
-                        put("FileName", fileName)
+                        put("PlayMode", playMode)
+                        if (playMode == "ByName") put("FileName", fileName)
                         put("StreamType", 0)
                         put("Value", 0)
                         put("TransMode", "TCP")
@@ -57,85 +62,262 @@ class RecordedClipExporter(
             },
         )
 
-    /** Downloads the raw XM-framed clip bytes into memory. */
+    /** Downloads the raw XM-framed clip bytes into memory, with a hard size cap. */
     suspend fun download(fileName: String, begin: String, end: String, onProgress: (Long) -> Unit = {}): ByteArray =
-        downloadInternal(fileName, begin, end, maxBytes = Long.MAX_VALUE, onProgress)
+        downloadInternal(fileName, begin, end, MAX_BUFFERED_EXPORT_BYTES, false, onProgress)
 
-    /**
-     * Pulls only the start of a clip (enough for VPS/SPS/PPS + first IDR) so we
-     * can build a thumbnail without waiting for a full multi-MB download.
-     */
+    /** A thumbnail is deliberately incomplete; it must never be used as an export. */
     suspend fun downloadPrefix(
         fileName: String,
         begin: String,
         end: String,
         maxBytes: Long = THUMB_PREFIX_BYTES,
-    ): ByteArray = downloadInternal(fileName, begin, end, maxBytes = maxBytes)
+    ): ByteArray = downloadInternal(fileName, begin, end, maxBytes, true)
 
     private suspend fun downloadInternal(
         fileName: String,
         begin: String,
         end: String,
         maxBytes: Long,
+        prefix: Boolean,
         onProgress: (Long) -> Unit = {},
-    ): ByteArray =
-        coroutineScope {
-            val collected = ByteArrayOutputStream()
-            // Subscribe BEFORE sending so no data frame is missed (same
-            // race-avoidance pattern the rest of the app uses).
-            val job = async(start = CoroutineStart.UNDISPATCHED) {
-                var lastReport = 0L
-                // Match tools/live/sdcard_download.py: after DownloadStart, keep every
-                // non-JSON body until a zero-length frame. Filtering only mid=1426
-                // misses firmwares that deliver the file on a neighbouring mid.
-                transport.incomingFrames
-                    .takeWhile { frame ->
-                        frame.header.payloadLength > 0 && collected.size() < maxBytes
-                    }
-                    .filter { frame ->
-                        val p = frame.payload
-                        if (p.isEmpty()) return@filter false
-                        if (p[0] == '{'.code.toByte()) return@filter false
-                        frame.header.messageId == PB_DATA ||
-                            (p.size >= 4 && p[0] == 0.toByte() && p[1] == 0.toByte() && p[2] == 1.toByte())
-                    }
-                    .collect {
-                        collected.write(it.payload)
-                        val now = System.currentTimeMillis()
-                        if (now - lastReport >= 250) {
-                            onProgress(collected.size().toLong())
-                            lastReport = now
-                        }
-                    }
-                onProgress(collected.size().toLong())
-                collected.toByteArray()
-            }
-            commandChannel.sendJson(PB_CLAIM, body("Claim", fileName, begin, end))
-            commandChannel.sendJson(PB_CTRL, body("DownloadStart", fileName, begin, end))
-            val timeout = if (maxBytes < Long.MAX_VALUE) THUMB_TIMEOUT_MS else DOWNLOAD_TIMEOUT_MS
-            val raw = try {
-                withTimeout(timeout) { job.await() }
-            } finally {
-                runCatching { commandChannel.sendJson(PB_CTRL, body("DownloadStop", fileName, begin, end)) }
-                // Prefix mode cancels the collector mid-stream; let the camera settle.
-                if (maxBytes < Long.MAX_VALUE) {
-                    job.cancel()
-                }
-            }
-            raw
+    ): ByteArray {
+        val collected = ByteArrayOutputStream()
+        transfer(fileName, begin, end, maxBytes, prefix,
+            if (prefix) THUMB_TIMEOUT_MS else DOWNLOAD_TIMEOUT_MS, onProgress) {
+            collected.write(it)
         }
+        return collected.toByteArray()
+    }
 
-    /** Downloads [fileName] and writes a playable MP4 to [outFile]; returns it. */
-    suspend fun exportToMp4(
+    /**
+     * A full export is successful only after a playback data terminator.
+     * Neither a byte estimate nor a stall proves completion. Prefix requests
+     * may intentionally stop early; the two policies must never be conflated.
+     */
+    private suspend fun transfer(
         fileName: String,
         begin: String,
         end: String,
+        maxBytes: Long,
+        prefix: Boolean,
+        timeout: Long,
+        onProgress: (Long) -> Unit,
+        write: (ByteArray) -> Unit,
+    ) = coroutineScope {
+        require(maxBytes > 0) { "No space available for recording" }
+        val bytes = java.util.concurrent.atomic.AtomicLong()
+        var ended = false
+        var budgetReached = false
+        val mediaIds = mutableSetOf(PB_DATA)
+        val job = async(start = CoroutineStart.UNDISPATCHED) {
+            var lastReport = 0L
+            transport.incomingFrames.takeWhile { frame ->
+                if (frame.header.session != sessionId) return@takeWhile true
+                val payload = frame.payload
+                val mid = frame.header.messageId
+                if (payload.isEmpty()) {
+                    if (mid in mediaIds && bytes.get() > 0) {
+                        ended = true
+                        return@takeWhile false
+                    }
+                    return@takeWhile true
+                }
+                if (payload[0] == '{'.code.toByte()) return@takeWhile true
+                val annexB = payload.size >= 4 && payload[0] == 0.toByte() &&
+                    payload[1] == 0.toByte() && payload[2] == 1.toByte()
+                if (mid != PB_DATA && !annexB) return@takeWhile true
+                mediaIds += mid
+                val remaining = maxBytes - bytes.get()
+                if (payload.size.toLong() > remaining) {
+                    budgetReached = true
+                    if (prefix && remaining > 0) {
+                        write(payload.copyOf(remaining.toInt()))
+                        bytes.addAndGet(remaining)
+                    }
+                    return@takeWhile false
+                }
+                write(payload)
+                val count = bytes.addAndGet(payload.size.toLong())
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastReport >= 250) {
+                    onProgress(count)
+                    lastReport = now
+                }
+                if (prefix && count >= maxBytes) {
+                    budgetReached = true
+                    return@takeWhile false
+                }
+                true
+            }.collect {}
+            when {
+                ended -> TransferOutcome.TERMINATED
+                budgetReached -> TransferOutcome.BUDGET
+                else -> TransferOutcome.INTERRUPTED
+            }
+        }
+        val stall = async {
+            var last = bytes.get()
+            var since = android.os.SystemClock.elapsedRealtime()
+            while (true) {
+                delay(1_000)
+                val current = bytes.get()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (current != last) {
+                    last = current
+                    since = now
+                } else if (current > 0 && now - since >= STREAM_STALL_TIMEOUT_MS) {
+                    break
+                }
+            }
+            TransferOutcome.INTERRUPTED
+        }
+        val outcome = try {
+            // Subscribe first and always stop even if Claim/Start fails.
+            commandChannel.sendJson(PB_CLAIM, body("Claim", fileName, begin, end))
+            commandChannel.sendJson(PB_CTRL, body("DownloadStart", fileName, begin, end))
+            select {
+                job.onAwait { it }
+                stall.onAwait { it }
+                onTimeout(timeout) { TransferOutcome.INTERRUPTED }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                job.cancelAndJoin()
+                stall.cancelAndJoin()
+                runCatching { commandChannel.sendJson(PB_CTRL, body("DownloadStop", fileName, begin, end)) }
+            }
+        }
+        val count = bytes.get()
+        onProgress(count)
+        require(transferAccepted(outcome, count, prefix)) {
+            "Transfer incomplete after $count bytes (${outcome.name.lowercase()}) — please retry"
+        }
+    }
+
+    /**
+     * Downloads [fileName] and writes a playable MP4 to [outFile]; returns it.
+     * The device ignores StartTime/EndTime for PlayMode=ByName downloads (it
+     * always streams the whole storage segment), so the requested time window
+     * is applied on the remux side via [trimBegin]/[trimEnd] ("yyyy-MM-dd
+     * HH:mm:ss" inside the file's span; null = untrimmed).
+     */
+    suspend fun exportToMp4(
+        fileName: String,
+        fileBegin: String,
+        fileEnd: String,
         outFile: File,
         onProgress: (Long) -> Unit = {},
+        trimBegin: String? = null,
+        trimEnd: String? = null,
+        fileSizeKb: Int = 0,
     ): File {
-        val raw = download(fileName, begin, end, onProgress)
-        XmHevcMuxer.writeMp4(raw, outFile, durationUs = clipDurationUs(begin, end))
-        return outFile
+        val window = recordingWindow(fileBegin, fileEnd, trimBegin, trimEnd)
+        try {
+            if (dropsAudio(fileBegin, fileEnd, fileSizeKb)) {
+                return exportToMp4Streaming(fileName, fileBegin, fileEnd, outFile, window, onProgress)
+            }
+            // ByName selects the exact recording (and therefore its channel).
+            // Its bounds are the full segment; local trimming uses that domain,
+            // not an assumed stream starting at the requested offset.
+            val raw = download(fileName, fileBegin, fileEnd, onProgress)
+            XmHevcMuxer.writeMp4(raw, outFile, durationUs = window.durationUs,
+                trimStartUs = window.startUs, trimEndUs = window.endUs)
+            require(outFile.exists() && outFile.length() > 0) { "remux produced empty file" }
+            return outFile
+        } catch (e: Exception) {
+            outFile.delete()
+            throw e
+        }
+    }
+
+    /**
+     * Download the selected segment to disk, then trim in its original time
+     * domain. ByTime without a channel is ambiguous on multi-channel NVRs.
+     * Until actual frame timestamps are available, trim positions are estimates.
+     */
+    private suspend fun exportToMp4Streaming(
+        fileName: String,
+        fileBegin: String,
+        fileEnd: String,
+        outFile: File,
+        window: RecordingWindow,
+        onProgress: (Long) -> Unit,
+    ): File {
+        outFile.parentFile?.mkdirs()
+        val temp = File.createTempFile("clip_raw_", ".annexb", outFile.parentFile)
+        try {
+            // Reserve space for both raw bytes and the resulting MP4.
+            val budget = temp.usableSpace / 2
+            java.io.BufferedOutputStream(java.io.FileOutputStream(temp)).use { out ->
+                transfer(fileName, fileBegin, fileEnd, budget, false,
+                    STREAMING_DOWNLOAD_TIMEOUT_MS, onProgress) { out.write(it) }
+            }
+            remuxFileStreaming(temp, outFile, 0L, window.durationUs, temp.length(),
+                trimStartUs = window.startUs, trimEndUs = window.endUs, onProgress = onProgress)
+            return outFile
+        } finally {
+            temp.delete()
+        }
+    }
+
+    /**
+     * Pass 2: re-read the temp file in bounded chunks, split NALs
+     * incrementally and feed [StreamingClipMuxer]. Nothing larger than one
+     * chunk plus one pending NAL is ever held in RAM.
+     */
+    private suspend fun remuxFileStreaming(
+        tempFile: File,
+        outFile: File,
+        domainStartUs: Long,
+        domainDurationUs: Long,
+        domainTotalBytes: Long,
+        trimStartUs: Long,
+        trimEndUs: Long,
+        onProgress: (Long) -> Unit,
+    ) {
+        val muxer = StreamingClipMuxer(
+            outFile,
+            domainStartUs = domainStartUs,
+            domainDurationUs = domainDurationUs,
+            domainTotalBytes = domainTotalBytes,
+            trimStartUs = trimStartUs,
+            trimEndUs = trimEndUs,
+        )
+        val splitter = AnnexBStreamSplitter()
+        val buf = ByteArray(STREAMING_READ_CHUNK)
+        android.util.Log.i(
+            TAG,
+            "streaming export: pass 2 remux domain=[$domainStartUs..+${domainDurationUs}us] " +
+                "trim=[$trimStartUs..$trimEndUs] bytes=$domainTotalBytes",
+        )
+        val startedAt = System.currentTimeMillis()
+        var remuxed = 0L
+        try {
+            java.io.BufferedInputStream(java.io.FileInputStream(tempFile)).use { input ->
+                var read: Int
+                while (input.read(buf).also { read = it } > 0) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    val chunk = if (read == buf.size) buf else buf.copyOf(read)
+                    for ((off, nal) in splitter.feed(chunk)) muxer.feed(nal, off)
+                    remuxed += read
+                    onProgress(remuxed)
+                }
+                for ((off, nal) in splitter.finish()) muxer.feed(nal, off)
+            }
+            muxer.finish()
+            android.util.Log.i(
+                TAG,
+                "streaming export: pass 2 done in ${System.currentTimeMillis() - startedAt}ms, " +
+                    "remuxed=$remuxed out=${outFile.length()}",
+            )
+            require(outFile.exists() && outFile.length() > 0) { "remux produced empty file" }
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "streaming export: pass 2 failed after $remuxed bytes", e)
+            muxer.abort()
+            outFile.delete()
+            throw e
+        }
     }
 
     /** Downloads a short prefix and remuxes a tiny MP4 suitable for a first-frame thumb. */
@@ -157,54 +339,32 @@ class RecordedClipExporter(
         end: String,
         cacheDir: File,
         onProgress: (Long) -> Unit = {},
-    ): File = coroutineScope {
+        fileSizeKb: Int = 0,
+    ): File {
         cacheDir.mkdirs()
-        val collected = ByteArrayOutputStream()
-        val job = async(start = CoroutineStart.UNDISPATCHED) {
-            var lastReport = 0L
-            transport.incomingFrames
-                .takeWhile { it.header.payloadLength > 0 }
-                .filter { frame ->
-                    val p = frame.payload
-                    if (p.isEmpty()) return@filter false
-                    if (p[0] == '{'.code.toByte()) return@filter false
-                    frame.header.messageId == PB_DATA ||
-                        (p.size >= 4 && p[0] == 0.toByte() && p[1] == 0.toByte() && p[2] == 1.toByte())
-                }
-                .collect {
-                    collected.write(it.payload)
-                    val size = collected.size().toLong()
-                    val now = System.currentTimeMillis()
-                    if (now - lastReport >= 200) {
-                        onProgress(size)
-                        lastReport = now
-                    }
-                }
-            onProgress(collected.size().toLong())
-            collected.toByteArray()
-        }
-        commandChannel.sendJson(PB_CLAIM, body("Claim", fileName, begin, end))
-        commandChannel.sendJson(PB_CTRL, body("DownloadStart", fileName, begin, end))
-        val raw = try {
-            withTimeout(DOWNLOAD_TIMEOUT_MS) { job.await() }
-        } finally {
-            runCatching { commandChannel.sendJson(PB_CTRL, body("DownloadStop", fileName, begin, end)) }
-        }
-        require(raw.isNotEmpty()) { "empty stream for playback" }
         val finalFile = File(cacheDir, "play_full_${System.currentTimeMillis()}.mp4")
-        XmHevcMuxer.writeMp4(raw, finalFile, durationUs = clipDurationUs(begin, end))
-        require(finalFile.exists() && finalFile.length() > 0) { "remux produced empty file" }
-        finalFile
+        return exportToMp4(fileName, begin, end, finalFile, onProgress, fileSizeKb = fileSizeKb)
     }
 
     companion object {
         const val PB_CLAIM = 1424
         const val PB_CTRL = 1420
         const val PB_DATA = 1426
+        private const val TAG = "ClipExport"
         private const val DOWNLOAD_TIMEOUT_MS = 180_000L
         private const val THUMB_TIMEOUT_MS = 25_000L
         /** ~first GOP; enough for SPS + IDR on typical XM clips. */
         const val THUMB_PREFIX_BYTES = 768_000L
+
+        /** Clips at least this long export through the RAM-bounded streaming path. */
+        internal val STREAMING_THRESHOLD_US = 15L * 60 * 1_000_000
+        /** Segments bigger than this (FileLength×2 safety factor) must stream, not buffer. */
+        internal val MAX_BUFFERED_EXPORT_BYTES = 32L * 1024 * 1024
+        /** A full download of a multi-GB clip over Wi-Fi/LAN legitimately takes minutes. */
+        private const val STREAMING_DOWNLOAD_TIMEOUT_MS = 900_000L
+        /** A stall is an interrupted transfer, never proof of completion. */
+        private const val STREAM_STALL_TIMEOUT_MS = 8_000L
+        private const val STREAMING_READ_CHUNK = 1 shl 20
 
         private val XM_TIME: java.time.format.DateTimeFormatter =
             java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
@@ -219,6 +379,32 @@ class RecordedClipExporter(
             } catch (_: Exception) {
                 null
             }
+        }
+
+        /**
+         * Parses OPFileQuery's FileLength into KB. Live-confirmed format on
+         * this firmware: a HEX string with 0x prefix ("0x0003FBCC" = 261068 KB
+         * ≈ 255 MB for a 1-hour segment). Decimal values are also accepted.
+         */
+        fun parseFileLengthKb(raw: String): Int {
+            val s = raw.trim()
+            val v = if (s.startsWith("0x", ignoreCase = true)) {
+                s.substring(2).toLongOrNull(16)
+            } else {
+                s.toLongOrNull()
+            }
+            return v?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt() ?: 0
+        }
+
+        /**
+         * True when this clip goes through the RAM-bounded streaming path,
+         * which drops audio (G.711→AAC needs the whole audio stream buffered).
+         * Callers surface this to the user ("video only") for long exports.
+         */
+        fun dropsAudio(fileBegin: String, fileEnd: String, fileSizeKb: Int): Boolean {
+            val durUs = clipDurationUs(fileBegin, fileEnd)
+            val bytes = fileSizeKb.toLong() * 1024L
+            return fileSizeKb <= 0 || (durUs != null && durUs >= STREAMING_THRESHOLD_US) || bytes > MAX_BUFFERED_EXPORT_BYTES
         }
     }
 }

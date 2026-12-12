@@ -71,6 +71,7 @@ fun CameraListScreen(
     onAddDiscovered: (DiscoveryBeacon) -> Unit,
     onPairBluetooth: () -> Unit,
     onOpenSettings: (String) -> Unit,
+    onOpenAppSettings: () -> Unit,
     viewModel: CameraListViewModel = viewModel(),
 ) {
     val saved by viewModel.savedCameras.collectAsState()
@@ -96,6 +97,9 @@ fun CameraListScreen(
         actions = {
             IconButton(onClick = onOpenGrid, enabled = saved.isNotEmpty()) {
                 Icon(Icons.Default.GridView, contentDescription = "Multi-view grid")
+            }
+            IconButton(onClick = onOpenAppSettings) {
+                Icon(Icons.Default.Settings, contentDescription = "App settings")
             }
         },
         floatingActionButton = {
@@ -167,7 +171,12 @@ fun CameraListScreen(
                     )
                 }
             }
-            items(saved, key = { it.id }) { camera ->
+            // Keys are prefixed per section: a discovered beacon whose
+            // identityKey equals a saved camera's id (discovery-prefill ids are
+            // the beacon identity) must never collide with the saved entry --
+            // the VM's discovered-filter updates a frame later than the saved
+            // list, and Compose crashes on a duplicate key in that frame.
+            items(saved, key = { "saved:${it.id}" }) { camera ->
                 SavedCameraCard(
                     camera = camera,
                     online = camera.id in onlineIds,
@@ -186,7 +195,7 @@ fun CameraListScreen(
                         modifier = Modifier.padding(top = 16.dp, bottom = 6.dp),
                     )
                 }
-                items(discovered, key = { it.identityKey }) { beacon ->
+                items(discovered, key = { "discovered:${it.identityKey}" }) { beacon ->
                     DiscoveredCameraCard(beacon, onAdd = { onAddDiscovered(beacon) })
                 }
             }

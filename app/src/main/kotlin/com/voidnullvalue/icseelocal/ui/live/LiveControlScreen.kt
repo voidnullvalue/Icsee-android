@@ -37,6 +37,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -102,6 +104,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,8 +118,13 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -146,6 +154,7 @@ import com.voidnullvalue.icseelocal.ui.devicemanagement.RecordingDayTimeline
 import com.voidnullvalue.icseelocal.video.isOnAir
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 
 private val OverlayBg = Color(0x99000000)
@@ -157,6 +166,7 @@ private enum class LiveBottomTab { Controls, Recordings, Saved }
 @Composable
 fun LiveControlScreen(
     cameraId: String,
+    channelIndex: Int = 0,
     onOpenDiagnostics: () -> Unit,
     onOpenDeviceManagement: () -> Unit,
     onOpenImageSettings: () -> Unit,
@@ -208,6 +218,33 @@ fun LiveControlScreen(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
+    // —— In-live swipe pager (vendor-style): pages = every saved camera, and
+    // every channel of multi-channel devices. The settled page drives
+    // viewModel.loadCamera(entry); pinch-zoom stays fullscreen-only, so the
+    // horizontal swipe never fights a zoom/steer gesture.
+    val cameras by viewModel.cameras.collectAsState()
+    val currentEntry by viewModel.currentEntry.collectAsState()
+    val entries = remember(cameras) { buildPagerEntries(cameras) }
+    val pagerState = rememberPagerState(initialPage = 0) { entries.size }
+    val settledPage = pagerState.settledPage
+    var pagerInitialized by remember(cameraId, channelIndex) { mutableStateOf(false) }
+    // Initialize the pager from navigation before observing page changes.
+    // A retained ViewModel from a different screen is not a selection.
+    LaunchedEffect(cameraId, channelIndex, entries) {
+        if (entries.isEmpty()) return@LaunchedEffect
+        val selected = currentEntry?.takeIf { it.camera.id == viewModel.currentCameraId }
+        val start = entries.indexOfFirst { it.camera.id == cameraId && it.channelIndex == channelIndex }
+        if (start < 0) return@LaunchedEffect
+        val current = entries.indexOfFirst { selected != null && it.camera.id == selected.camera.id && it.channelIndex == selected.channelIndex }
+        val initial = if (pagerInitialized && current >= 0) current else start
+        pagerState.scrollToPage(initial)
+        pagerInitialized = true
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            entries.getOrNull(page)?.let(viewModel::loadCamera)
+        }
+    }
+    val shownLabel = currentEntry?.label ?: camera?.displayName
+
     fun clampPan(raw: Offset, s: Float): Offset {
         if (s <= 1.01f || viewportSize.width == 0) return Offset.Zero
         val maxX = viewportSize.width * (s - 1f) / 2f
@@ -234,16 +271,20 @@ fun LiveControlScreen(
             viewModel.clearStatusToast()
         }
     }
-    LaunchedEffect(bottomTab, state) {
-        if (bottomTab == LiveBottomTab.Recordings && state is ConnectionState.Authenticated) {
-            if (dmState.recordings == null && !dmState.recordingsQuerying) {
-                deviceManagementViewModel.loadAllRecordings()
-            }
-        }
+    LaunchedEffect(bottomTab) {
         if (bottomTab == LiveBottomTab.Saved) {
             localMedia = withContext(Dispatchers.IO) {
                 com.voidnullvalue.icseelocal.storage.LocalMediaLibrary.listAll(context)
             }
+        }
+    }
+    // Swiping to another camera/channel must also retarget the device-
+    // management session (recordings tab + full recordings browser).
+    LaunchedEffect(currentEntry?.camera?.id, currentEntry?.channelIndex, bottomTab) {
+        val entry = currentEntry ?: return@LaunchedEffect
+        if (bottomTab == LiveBottomTab.Recordings) {
+            deviceManagementViewModel.enterFocus(entry.camera.id, entry.channelIndex)
+            deviceManagementViewModel.loadAllRecordings()
         }
     }
     LaunchedEffect(fullscreen, fsChromeVisible) {
@@ -276,22 +317,29 @@ fun LiveControlScreen(
     }
 
     // Immersive chrome + force landscape in fullscreen. configChanges on the
-    // Activity keeps the nav stack alive across the orientation change.
-    DisposableEffect(fullscreen) {
+    // Activity keeps the nav stack alive across the orientation change. The
+    // Rotate button (fullscreen overlay) toggles an explicit landscape lock —
+    // working even when the system auto-rotate is off.
+    var landscapeLocked by remember { mutableStateOf(false) }
+    DisposableEffect(fullscreen, landscapeLocked) {
         val window = activity?.window
-        if (fullscreen) {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-            fsChromeVisible = true
-            if (window != null) {
+        when {
+            fullscreen && landscapeLocked ->
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            fullscreen -> {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                fsChromeVisible = true
+            }
+            else -> activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        if (window != null) {
+            if (fullscreen) {
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 WindowInsetsControllerCompat(window, window.decorView).let { c ->
                     c.hide(WindowInsetsCompat.Type.systemBars())
                     c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 }
-            }
-        } else {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            if (window != null) {
+            } else {
                 WindowCompat.setDecorFitsSystemWindows(window, true)
                 WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
             }
@@ -307,6 +355,7 @@ fun LiveControlScreen(
 
     BackHandler(enabled = fullscreen) {
         resetZoom()
+        landscapeLocked = false
         fullscreen = false
     }
 
@@ -328,7 +377,7 @@ fun LiveControlScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(camera?.displayName ?: "Live", color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, fontSize = 15.sp)
+                    Text(shownLabel ?: "Live", color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, fontSize = 15.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         PlaybackStatusChip(rtspState)
                         if (bitrateBps > 0) {
@@ -368,80 +417,77 @@ fun LiveControlScreen(
         Box(
             Modifier
                 .fillMaxWidth()
-                .weight(if (fullscreen) 1f else 0.42f)
-                .clip(if (fullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(0.dp)),
+                .weight(if (fullscreen) 1f else 0.42f),
         ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .clipToBounds()
-                    .onSizeChanged { viewportSize = it }
-                    .pointerInput(fullscreen) {
-                        detectTransformGestures(panZoomLock = true) { centroid, pan, zoom, _ ->
-                            val oldScale = scale
-                            val newScale = (oldScale * zoom).coerceIn(1f, 5f)
-                            if (newScale <= 1.01f) {
-                                scale = 1f
-                                offset = Offset.Zero
-                                return@detectTransformGestures
+            if (fullscreen) {
+                // Fullscreen: the shown camera only — pinch-zoom owns gestures.
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
+                        .onSizeChanged { viewportSize = it }
+                        .pointerInput(fullscreen) {
+                            detectTransformGestures(panZoomLock = true) { centroid, pan, zoom, _ ->
+                                val oldScale = scale
+                                val newScale = (oldScale * zoom).coerceIn(1f, 5f)
+                                if (newScale <= 1.01f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                    return@detectTransformGestures
+                                }
+                                val cx = size.width / 2f
+                                val cy = size.height / 2f
+                                val focus = Offset(centroid.x - cx, centroid.y - cy)
+                                val ratio = newScale / oldScale
+                                val zoomed = Offset(
+                                    offset.x * ratio + focus.x * (1f - ratio),
+                                    offset.y * ratio + focus.y * (1f - ratio),
+                                )
+                                scale = newScale
+                                offset = clampPan(zoomed + pan, newScale)
+                                if (fullscreen) fsChromeVisible = true
                             }
-                            val cx = size.width / 2f
-                            val cy = size.height / 2f
-                            val focus = Offset(centroid.x - cx, centroid.y - cy)
-                            val ratio = newScale / oldScale
-                            val zoomed = Offset(
-                                offset.x * ratio + focus.x * (1f - ratio),
-                                offset.y * ratio + focus.y * (1f - ratio),
-                            )
-                            scale = newScale
-                            offset = clampPan(zoomed + pan, newScale)
-                            if (fullscreen) fsChromeVisible = true
                         }
-                    }
-                    .pointerInput(fullscreen) {
-                        if (fullscreen) {
+                        .pointerInput(fullscreen) {
                             detectTapGestures { fsChromeVisible = !fsChromeVisible }
                         }
-                    }
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    },
-            ) {
-                CameraStreamPlayer(
-                    exoPlayer = viewModel.rtspPlayer.exoPlayer,
-                    playbackState = rtspState,
-                    modifier = Modifier.fillMaxSize(),
-                    title = if (fullscreen) camera?.displayName else null,
-                    mainStream = mainStream,
-                    muted = muted,
-                    recording = recording,
-                    recordElapsedLabel = if (recording) formatDuration(recordElapsedMs) else null,
-                    bitrateLabel = if (bitrateBps > 0) formatBitrate(bitrateBps) else null,
-                    showOverlay = true,
-                    overlayInitiallyVisible = fullscreen,
-                    fullscreen = fullscreen,
-                    onBindPlayerView = viewModel::bindPlayerView,
-                    onToggleMute = viewModel::toggleMute,
-                    onToggleQuality = {
-                        viewModel.setStreamType(
-                            if (mainStream) StreamType.SUB else StreamType.MAIN,
-                        )
-                    },
-                    onSnapshot = viewModel::takeSnapshot,
-                    onToggleRecording = viewModel::toggleRecording,
-                    onReconnect = viewModel::reconnectRtsp,
-                    onFullscreen = { fullscreen = true },
-                    onExitFullscreen = { resetZoom(); fullscreen = false },
-                    onEnterPip = { mainActivity?.enterPipIfEligible() },
-                    onOverlayVisibilityChanged = { visible -> if (fullscreen) fsChromeVisible = visible },
-                )
-            }
-
-            // Legacy fullscreen top chrome removed — CameraStreamPlayer owns overlay.
-            if (fullscreen) {
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                ) {
+                    CameraStreamPlayer(
+                        exoPlayer = viewModel.rtspPlayer.exoPlayer,
+                        playbackState = rtspState,
+                        modifier = Modifier.fillMaxSize(),
+                        title = shownLabel,
+                        mainStream = mainStream,
+                        muted = muted,
+                        recording = recording,
+                        recordElapsedLabel = if (recording) formatDuration(recordElapsedMs) else null,
+                        bitrateLabel = if (bitrateBps > 0) formatBitrate(bitrateBps) else null,
+                        showOverlay = true,
+                        overlayInitiallyVisible = fullscreen,
+                        fullscreen = fullscreen,
+                        onBindPlayerView = viewModel::bindPlayerView,
+                        onToggleMute = viewModel::toggleMute,
+                        onToggleQuality = {
+                            viewModel.setStreamType(
+                                if (mainStream) StreamType.SUB else StreamType.MAIN,
+                            )
+                        },
+                        onSnapshot = viewModel::takeSnapshot,
+                        onToggleRecording = viewModel::toggleRecording,
+                        onReconnect = viewModel::reconnectRtsp,
+                        onFullscreen = { fullscreen = true },
+                        onExitFullscreen = { resetZoom(); landscapeLocked = false; fullscreen = false },
+                        onRotate = { landscapeLocked = !landscapeLocked },
+                        onEnterPip = { mainActivity?.enterPipIfEligible() },
+                        onOverlayVisibilityChanged = { visible -> if (fullscreen) fsChromeVisible = visible },
+                    )
+                }
                 statusToast?.let { msg ->
                     Text(
                         msg,
@@ -454,6 +500,78 @@ fun LiveControlScreen(
                             .background(OverlayBg)
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                     )
+                }
+            } else {
+                // Normal mode: swipe pager over cameras/channels. The shared
+                // ExoPlayer only renders on the settled page; other pages show
+                // a placeholder. Pinch-zoom is fullscreen-only by design.
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                    pageSpacing = 8.dp,
+                ) { page ->
+                    val entry = entries.getOrNull(page) ?: return@HorizontalPager
+                    Box(Modifier.fillMaxSize().clipToBounds()) {
+                        if (page == settledPage) {
+                            CameraStreamPlayer(
+                                exoPlayer = viewModel.rtspPlayer.exoPlayer,
+                                playbackState = rtspState,
+                                modifier = Modifier.fillMaxSize(),
+                                mainStream = mainStream,
+                                muted = muted,
+                                recording = recording,
+                                recordElapsedLabel = if (recording) formatDuration(recordElapsedMs) else null,
+                                bitrateLabel = if (bitrateBps > 0) formatBitrate(bitrateBps) else null,
+                                showOverlay = true,
+                                overlayInitiallyVisible = false,
+                                fullscreen = false,
+                                onBindPlayerView = viewModel::bindPlayerView,
+                                onToggleMute = viewModel::toggleMute,
+                                onToggleQuality = {
+                                    viewModel.setStreamType(
+                                        if (mainStream) StreamType.SUB else StreamType.MAIN,
+                                    )
+                                },
+                                onSnapshot = viewModel::takeSnapshot,
+                                onToggleRecording = viewModel::toggleRecording,
+                                onReconnect = viewModel::reconnectRtsp,
+                                onFullscreen = { fullscreen = true },
+                                onExitFullscreen = { resetZoom(); fullscreen = false },
+                                onEnterPip = { mainActivity?.enterPipIfEligible() },
+                            )
+                            if (!rtspState.isOnAir) {
+                                // The shared ExoPlayer keeps the previously shown
+                                // camera's last frame while this page connects.
+                                Box(
+                                    Modifier.fillMaxSize().background(Color.Black),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        "Connecting ${entry.label}…",
+                                        color = Color.White.copy(0.8f),
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(
+                                Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    entry.label,
+                                    color = Color.White.copy(0.85f),
+                                    fontSize = 14.sp,
+                                )
+                                Text(
+                                    "Swipe to live",
+                                    color = Color.White.copy(0.6f),
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1490,14 +1608,42 @@ private fun TimeRangeExportPanel(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(4.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(Modifier.weight(1f)) {
+        // Start/End groups are centered as natural-width columns: fixed-width
+        // weight(1f) halves were too narrow for the spinners on small screens.
+        val startHourFocus = remember { FocusRequester() }
+        val startMinuteFocus = remember { FocusRequester() }
+        val endHourFocus = remember { FocusRequester() }
+        val endMinuteFocus = remember { FocusRequester() }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                Modifier.padding(end = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Text("Start", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TimeSpinner(hour = startHour, minute = startMinute, onHourChange = { startHour = it }, onMinuteChange = { startMinute = it })
+                TimeSpinner(
+                    hour = startHour,
+                    minute = startMinute,
+                    onHourChange = { startHour = it },
+                    onMinuteChange = { startMinute = it },
+                    hourFocus = startHourFocus,
+                    minuteFocus = startMinuteFocus,
+                    onMinuteFilled = { endHourFocus.requestFocus() },
+                )
             }
-            Column(Modifier.weight(1f)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("End", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TimeSpinner(hour = endHour, minute = endMinute, onHourChange = { endHour = it }, onMinuteChange = { endMinute = it })
+                TimeSpinner(
+                    hour = endHour,
+                    minute = endMinute,
+                    onHourChange = { endHour = it },
+                    onMinuteChange = { endMinute = it },
+                    hourFocus = endHourFocus,
+                    minuteFocus = endMinuteFocus,
+                )
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -1530,25 +1676,74 @@ private fun TimeRangeExportPanel(
 }
 
 @Composable
-private fun TimeSpinner(hour: Int, minute: Int, onHourChange: (Int) -> Unit, onMinuteChange: (Int) -> Unit) {
+private fun TimeSpinner(
+    hour: Int,
+    minute: Int,
+    onHourChange: (Int) -> Unit,
+    onMinuteChange: (Int) -> Unit,
+    hourFocus: FocusRequester? = null,
+    minuteFocus: FocusRequester? = null,
+    onMinuteFilled: (() -> Unit)? = null,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        NumberSpinnerField(value = hour, range = 0..23, onChange = onHourChange, modifier = Modifier.width(44.dp))
-        Text(":", fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 2.dp))
-        NumberSpinnerField(value = minute, range = 0..59, onChange = onMinuteChange, modifier = Modifier.width(44.dp))
+        NumberSpinnerField(
+            value = hour,
+            range = 0..23,
+            onChange = onHourChange,
+            modifier = Modifier.width(52.dp),
+            focusRequester = hourFocus,
+            onFilled = { minuteFocus?.requestFocus() },
+        )
+        Text(":", fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 3.dp))
+        NumberSpinnerField(
+            value = minute,
+            range = 0..59,
+            onChange = onMinuteChange,
+            modifier = Modifier.width(52.dp),
+            focusRequester = minuteFocus,
+            onFilled = onMinuteFilled,
+        )
     }
 }
 
 @Composable
-private fun NumberSpinnerField(value: Int, range: IntRange, onChange: (Int) -> Unit, modifier: Modifier = Modifier) {
-    var text by remember(value) { mutableStateOf("%02d".format(value)) }
+private fun NumberSpinnerField(
+    value: Int,
+    range: IntRange,
+    onChange: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    focusRequester: FocusRequester? = null,
+    onFilled: (() -> Unit)? = null,
+) {
+    // TextFieldValue gives control over selection: on focus the whole text is
+    // selected, so the first typed digit replaces the old value no matter
+    // where the previous cursor sat. After two digits the focus auto-advances
+    // to the next field (see the onFilled chain in the panel).
+    var tv by remember { mutableStateOf(TextFieldValue("%02d".format(value))) }
+    LaunchedEffect(value) {
+        if (tv.text.toIntOrNull() != value) tv = TextFieldValue("%02d".format(value))
+    }
     androidx.compose.material3.OutlinedTextField(
-        value = text,
-        onValueChange = { raw ->
-            val digits = raw.filter { it.isDigit() }.take(2)
-            text = digits
-            digits.toIntOrNull()?.coerceIn(range)?.let(onChange)
+        value = tv,
+        onValueChange = { input ->
+            // Selection-only updates (the select-all on focus) must not fire
+            // the onFilled chain -- otherwise focusing one field cascades
+            // focus through the whole spinner chain.
+            if (input.text != tv.text) {
+                val digits = input.text.filter { it.isDigit() }.take(2)
+                digits.toIntOrNull()?.coerceIn(range)?.let(onChange)
+                tv = TextFieldValue(digits, selection = TextRange(digits.length))
+                if (digits.length == 2) onFilled?.invoke()
+            } else {
+                tv = input
+            }
         },
-        modifier = modifier.height(44.dp),
+        modifier = modifier
+            .height(52.dp)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { st ->
+                if (st.isFocused) tv = TextFieldValue(tv.text, selection = TextRange(0, tv.text.length))
+            },
         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center),
         singleLine = true,
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),

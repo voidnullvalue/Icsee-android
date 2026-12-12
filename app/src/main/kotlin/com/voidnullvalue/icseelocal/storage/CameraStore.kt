@@ -25,6 +25,8 @@ internal data class StoredCamera(
     val host: String,
     val dvripPort: Int,
     val channel: Int,
+    // kotlinx default keeps pre-channelCount JSON lists decodable.
+    val channelCount: Int = 1,
     val streamType: String,
     val rtspFallbackEnabled: Boolean,
     val rtspPort: Int,
@@ -41,6 +43,7 @@ internal data class StoredCamera(
 ) {
     fun toDescriptor() = CameraDescriptor(
         id = id, displayName = displayName, host = host, dvripPort = dvripPort, channel = channel,
+        channelCount = channelCount,
         streamType = StreamType.valueOf(streamType), rtspFallbackEnabled = rtspFallbackEnabled, rtspPort = rtspPort,
         mac = mac, serialNumber = serialNumber, pid = pid, firmwareVersion = firmwareVersion,
         httpPort = httpPort, sslPort = sslPort, udpPort = udpPort,
@@ -52,6 +55,7 @@ internal data class StoredCredentials(val username: String, val password: String
 
 private fun CameraDescriptor.toStored(ivBase64: String?, ciphertextBase64: String?) = StoredCamera(
     id = id, displayName = displayName, host = host, dvripPort = dvripPort, channel = channel,
+    channelCount = channelCount,
     streamType = streamType.name, rtspFallbackEnabled = rtspFallbackEnabled, rtspPort = rtspPort,
     mac = mac, serialNumber = serialNumber, pid = pid, firmwareVersion = firmwareVersion,
     httpPort = httpPort, sslPort = sslPort, udpPort = udpPort,
@@ -136,9 +140,58 @@ class CameraStore(
         return runCatching { json.decodeFromString<List<StoredCamera>>(raw) }
             .getOrDefault(emptyList())
             .deduplicateByIdKeepingNewest()
+            .mergeChannelChildren()
     }
 }
 
 /** Repairs lists written by older builds that could contain the same camera more than once. */
 internal fun List<StoredCamera>.deduplicateByIdKeepingNewest(): List<StoredCamera> =
     asReversed().distinctBy { it.id }.asReversed()
+
+/**
+ * One-time migration from the per-channel-descriptor model: an entry with id
+ * "X#chN" was a synthetic per-channel child of camera "X" (saved by builds
+ * that expanded multi-channel registrators into one descriptor per channel).
+ * Children of a surviving parent fold into it: the parent's channelCount is
+ * raised to cover the child, and the child's credentials are inherited when
+ * the parent has none of its own (children were normally saved with the same
+ * credentials, but a user may have re-saved either entry separately).
+ * Children whose parent no longer exists are PRESERVED as standalone entries
+ * -- they are real cameras the user configured, possibly with credentials
+ * that exist nowhere else. Nothing is silently discarded here.
+ */
+internal fun List<StoredCamera>.mergeChannelChildren(): List<StoredCamera> {
+    val children = filter { it.id.contains("#ch") }
+    if (children.isEmpty()) return this
+    val childChannel = children.associate { stored ->
+        val n = stored.id.substringAfterLast("#ch").toIntOrNull()
+        stored.id to (n ?: 0)
+    }
+    val parentsById = filter { !it.id.contains("#ch") }.associateBy { it.id }
+    val raised = children.fold(parentsById) { acc, child ->
+        val parentId = child.id.substringBeforeLast("#ch")
+        val parent = acc[parentId] ?: return@fold acc
+        val n = childChannel[child.id] ?: 0
+        // child n (1-based channel index n) means the parent covers n channels;
+        // only a channelCount increase is ever applied.
+        // Treat the encrypted IV and ciphertext as an inseparable pair.
+        val inherit = (parent.credentialIvBase64 == null || parent.credentialCiphertextBase64 == null) &&
+            child.credentialIvBase64 != null && child.credentialCiphertextBase64 != null
+        acc + (parentId to parent.copy(
+            channelCount = maxOf(parent.channelCount, n),
+            credentialIvBase64 = if (inherit) child.credentialIvBase64 else parent.credentialIvBase64,
+            credentialCiphertextBase64 = if (inherit) child.credentialCiphertextBase64 else parent.credentialCiphertextBase64,
+        ))
+    }
+    return mapNotNull { stored ->
+        when {
+            !stored.id.contains("#ch") -> raised[stored.id] ?: stored
+            // Folded into a surviving parent: the child disappears, but its
+            // credentials were inherited above.
+            raised.containsKey(stored.id.substringBeforeLast("#ch")) -> null
+            // Orphan (parent was never saved or was deleted): keep as a
+            // standalone entry rather than silently discarding it.
+            else -> stored
+        }
+    }
+}

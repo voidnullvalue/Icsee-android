@@ -31,6 +31,11 @@ data class CameraSettingsUiState(
     val host: String = "",
     val dvripPort: String = "34567",
     val channel: String = "0",
+    // NEW-camera only: how many channels to expand this host into (multi-
+    // channel NVR/PVR registrators). Editing an existing entry ignores it.
+    val channelCount: String = "1",
+    val detecting: Boolean = false,
+    val detectResult: String? = null,
     val streamType: StreamType = StreamType.MAIN,
     val rtspFallbackEnabled: Boolean = false,
     val rtspPort: String = "554",
@@ -80,6 +85,7 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                 host = found.host,
                 dvripPort = found.dvripPort.toString(),
                 channel = found.channel.toString(),
+                channelCount = found.channelCount.toString(),
                 streamType = found.streamType,
                 rtspFallbackEnabled = found.rtspFallbackEnabled,
                 rtspPort = found.rtspPort.toString(),
@@ -148,6 +154,59 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
         _state.value = transform(_state.value)
     }
 
+    /**
+     * Asks the device how many video channels it has (multi-channel NVR/PVR
+     * registrators), using the same candidate-login ladder as
+     * [retrieveRealCredentials]. Failure is non-fatal: the Channels field
+     * stays manually editable, and the detected name catalogs are not
+     * live-confirmed in this repo's docs (see PROTOCOL_STATUS.md).
+     */
+    fun detectChannels() {
+        val s = _state.value
+        if (s.host.isBlank()) {
+            _state.value = s.copy(detectResult = "Host / IP is required.")
+            return
+        }
+        viewModelScope.launch {
+            _state.value = _state.value.copy(detecting = true, detectResult = null)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    // Entered credentials FIRST: the user typed a real account
+                    // below, so probe it before any fallback. admin/blank goes
+                    // last (factory account, often expired or wrong on an
+                    // already-provisioned device).
+                    val saved = if (s.isExisting) store.credentialsFor(s.id) else null
+                    val candidates = listOf(
+                        s.username to s.password,
+                        saved?.username to saved?.password,
+                        "admin" to "",
+                    ).mapNotNull { (u, p) -> if (!u.isNullOrBlank()) u to (p ?: "") else null }
+                        .distinct()
+                    val client = DvrIpClient(s.host, s.dvripPort.toIntOrNull() ?: 34567)
+                    candidates.firstNotNullOfOrNull { (username, password) ->
+                        client.queryChannelCount(username, password)
+                    } ?: throw Exception(
+                        "Could not determine the channel count (logins tried: " +
+                            candidates.joinToString(", ") { it.first } +
+                            "). The device did not report a channel list — enter it manually.",
+                    )
+                }
+            }
+            result.onSuccess { count ->
+                _state.value = _state.value.copy(
+                    detecting = false,
+                    channelCount = count.toString(),
+                    detectResult = "✓ Device reported $count channel(s)",
+                )
+            }.onFailure { e ->
+                _state.value = _state.value.copy(
+                    detecting = false,
+                    detectResult = "✗ ${e.message ?: e.javaClass.simpleName}",
+                )
+            }
+        }
+    }
+
     fun save(onSaved: () -> Unit) {
         val s = _state.value
         if (s.host.isBlank()) {
@@ -160,6 +219,9 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
             // fail on some devices/keystore states -- never let that force-close
             // the app; surface it so the user can retry.
             val result = runCatching {
+                // ONE entry per device; multi-channel registrators keep their
+                // channel count on the descriptor and the swipe pager expands
+                // the channels itself.
                 store.save(
                     CameraDescriptor(
                         id = s.id,
@@ -167,6 +229,7 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                         host = s.host,
                         dvripPort = s.dvripPort.toIntOrNull() ?: 34567,
                         channel = s.channel.toIntOrNull() ?: 0,
+                        channelCount = s.channelCount.toIntOrNull()?.coerceIn(1, MAX_CHANNEL_COUNT) ?: 1,
                         streamType = s.streamType,
                         rtspFallbackEnabled = s.rtspFallbackEnabled,
                         rtspPort = s.rtspPort.toIntOrNull() ?: 554,
@@ -305,5 +368,10 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                 }
             }
         }
+    }
+
+    companion object {
+        /** Defensive upper bound; largest Xiongmai NVR/PVR channel counts seen are 16–32. */
+        const val MAX_CHANNEL_COUNT = 64
     }
 }

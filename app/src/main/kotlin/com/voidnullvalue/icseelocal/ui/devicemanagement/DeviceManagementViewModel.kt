@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -184,6 +185,20 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     // The coroutine observing the shared manager's state. Held so it can be cancelled
     // when we release the session (on re-load or navigation away).
     private var stateJob: Job? = null
+    private var loadJob: Job? = null
+    private var recordingsJob: Job? = null
+    private var downloadJob: Job? = null
+    private var requestedCameraId: String? = null
+    private var requestedChannelIndex = 0
+    private var focusGeneration = 0
+    private fun cancelFocusWork() {
+        focusGeneration++
+        loadJob?.cancel()
+        recordingsJob?.cancel()
+        downloadJob?.cancel()
+        thumbPrefetchJob?.cancel()
+        streamPlayJob?.cancel()
+    }
 
     // The camera we currently hold a registry acquire for (null = not holding).
     // Makes releaseSession idempotent so leaveFocus and onStop can't double-release.
@@ -196,6 +211,12 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * and play/download show "session not ready".
      */
     private var inFocus: Boolean = false
+
+    /** Channel override from the swipe pager (0 = the descriptor's own channel). */
+    private var activeChannelIndex: Int = 0
+
+    /** 0-based DVRIP channel the current focus targets. */
+    private val focusedChannel: Int get() = (camera?.channel ?: 0) + activeChannelIndex
 
     private data class ReadySession(
         val transport: DvripTransport,
@@ -232,9 +253,9 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * (ConfigEditor, ImageSettings, PlaybackBrowser) for the same camera does not
      * re-acquire.
      */
-    fun enterFocus(cameraId: String) {
+    fun enterFocus(cameraId: String, channelIndex: Int = 0) {
         inFocus = true
-        load(cameraId)
+        load(cameraId, channelIndex)
     }
 
     /**
@@ -244,18 +265,27 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      */
     fun leaveFocus() {
         inFocus = false
+        cancelFocusWork()
         releaseSession()
     }
 
-    fun load(cameraId: String) {
-        viewModelScope.launch {
+    fun load(cameraId: String, channelIndex: Int = 0) {
+        if (requestedCameraId == cameraId && requestedChannelIndex == channelIndex &&
+            (held?.id == cameraId || loadJob?.isActive == true)) return
+        cancelFocusWork()
+        requestedCameraId = cameraId
+        requestedChannelIndex = channelIndex
+        val generation = focusGeneration
+        releaseSession()
+        _state.value = DeviceManagementUiState()
+        camera = null
+        credentials = null
+        loadJob = viewModelScope.launch {
             val found = store.cameras.first().firstOrNull { it.id == cameraId } ?: return@launch
-
-            // Release any previously-held camera before acquiring the new one.
-            releaseSession()
-
-            camera = found
             val creds = store.credentialsFor(cameraId) ?: CameraCredentials("", "")
+            if (generation != focusGeneration) return@launch
+            activeChannelIndex = channelIndex
+            camera = found
             credentials = creds
             acquireSession(found, creds)
         }
@@ -281,6 +311,12 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 _state.value = _state.value.copy(connectionState = connState)
                 if (connState is ConnectionState.Authenticated) {
                     configChannel = DvripConfigChannel(manager.controlTransport!!, manager.commandChannel!!, connState.sessionId, getApplication())
+                    // Read-only time query so the recordings screen shows the
+                    // device clock immediately. Deliberately NO automatic clock
+                    // sync: OPTimeSetting overwrites the device clock with the
+                    // phone's time, which is wrong when timezones differ or the
+                    // NVR clock is NTP-managed. "Set clock" stays a manual button.
+                    refreshTime()
                     refreshAll()
                 }
             }
@@ -302,14 +338,14 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         // App backgrounded: release our registry ref. Live does the same; both
         // re-acquire on onStart while still inFocus. Deliberately NOT clearing
         // inFocus so onStart knows to come back.
+        cancelFocusWork()
         releaseSession()
     }
 
     override fun onStart(owner: LifecycleOwner) {
         if (!inFocus || held != null) return
-        val found = camera ?: return
-        val creds = credentials ?: return
-        acquireSession(found, creds)
+        val id = requestedCameraId ?: return
+        load(id, requestedChannelIndex)
     }
 
     /**
@@ -691,14 +727,38 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
      * merge. Live-confirmed 2026-07-09.
      */
     fun loadAllRecordings() {
-        val manager = sessionManager ?: return
-        val transport = manager.controlTransport ?: return
-        val channel = manager.commandChannel ?: return
-        val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId ?: return
-        val ch = camera?.channel ?: 0
-        viewModelScope.launch {
+        recordingsJob?.cancel()
+        val generation = focusGeneration
+        recordingsJob = viewModelScope.launch {
             _state.value = _state.value.copy(recordingsQuerying = true, recordings = null, errorMessage = null)
             runCatching {
+                // Cold open (recordings straight from the swipe pager): the
+                // DVRIP session may still be connecting. Wait for it instead of
+                // silently returning -- otherwise the list stays empty until
+                // the user presses Refresh manually.
+                val deadline = System.currentTimeMillis() + 15_000
+                val manager = run {
+                    var m = sessionManager
+                    while ((m == null || m.state.value !is ConnectionState.Authenticated) &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        delay(250)
+                        m = sessionManager
+                    }
+                    m
+                } ?: run {
+                    _state.value = _state.value.copy(recordingsQuerying = false, errorMessage = "Couldn't reach camera.")
+                    return@launch
+                }
+                val transport = manager.controlTransport ?: return@launch
+                val channel = manager.commandChannel ?: return@launch
+                val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId
+                    ?: run {
+                        _state.value = _state.value.copy(recordingsQuerying = false, errorMessage = "Couldn't reach camera.")
+                        return@launch
+                    }
+                if (generation != focusGeneration) return@launch
+                val ch = focusedChannel
                 val storageJson = "{\"Name\":\"StorageInfo\",\"StorageInfo\":{},\"SessionID\":\"0x%08x\"}".format(sid.toLong())
                 val storageText = sendAndAwait(transport, channel, DvripMessageIds.INFO_GET, DvripMessageIds.INFO_GET_RESPONSE, storageJson)
                 val storageDays = recordedDays(storageText)
@@ -719,6 +779,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                         thumbPath = hit?.thumbPath?.takeIf { path -> File(path).exists() },
                     )
                 }
+                if (generation != focusGeneration) return@launch
                 val dayKeys = merged.map { it.dayKey }.distinct().sortedDescending()
                 val selected = _state.value.selectedRecordingDay?.takeIf { it in dayKeys } ?: dayKeys.firstOrNull()
                 val diag = when {
@@ -733,8 +794,11 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     errorMessage = diag,
                 )
                 prefetchThumbsForDay(selected)
-            }.onFailure { _state.value = _state.value.copy(errorMessage = it.message ?: "Query failed", recordings = emptyList()) }
-            _state.value = _state.value.copy(recordingsQuerying = false)
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                if (generation == focusGeneration) _state.value = _state.value.copy(errorMessage = it.message ?: "Query failed", recordings = emptyList())
+            }
+            if (generation == focusGeneration) _state.value = _state.value.copy(recordingsQuerying = false)
         }
     }
 
@@ -849,32 +913,13 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    /** Sets the camera clock to the phone's current local time (`OPTimeSetting`, msg 1450). */
-    fun setCameraClock() {
-        val manager = sessionManager ?: return
-        val transport = manager.controlTransport ?: return
-        val channel = manager.commandChannel ?: return
-        val sid = (manager.state.value as? ConnectionState.Authenticated)?.sessionId ?: return
-        viewModelScope.launch {
-            _state.value = _state.value.copy(busy = true, errorMessage = null, statusMessage = null)
-            runCatching {
-                val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-                val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"0x%08x\"}".format(sid.toLong())
-                val text = sendAndAwait(transport, channel, DvripMessageIds.MACHINE_CONTROL, DvripMessageIds.MACHINE_CONTROL + 1, json)
-                val ret = text?.let { Regex("\"Ret\"\\s*:\\s*(\\d+)").find(it)?.groupValues?.get(1) }
-                if (ret == "100") _state.value = _state.value.copy(statusMessage = "Camera clock set to $now", deviceTime = now)
-                else _state.value = _state.value.copy(errorMessage = "Set clock failed (Ret=$ret)")
-            }.onFailure { _state.value = _state.value.copy(errorMessage = it.message ?: "Set clock failed") }
-            _state.value = _state.value.copy(busy = false)
-        }
-    }
-
     private fun parseRecordings(responseText: String): List<RecordedFile> {
         val root = runCatching { Json.parseToJsonElement(responseText) as? JsonObject }.getOrNull() ?: return emptyList()
         val arr = (root["OPFileQuery"] as? kotlinx.serialization.json.JsonArray) ?: return emptyList()
         return arr.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
             fun s(k: String) = o[k]?.jsonPrimitive?.content ?: ""
+
             RecordedFile(
                 beginTime = s("BeginTime"),
                 endTime = s("EndTime"),
@@ -997,7 +1042,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
             playUri = uri,
             playBuffering = false,
             playProgressBytes = 0,
-            playTitle = clip.beginTime,
+            playTitle = clip.beginTime + if (RecordedClipExporter.dropsAudio(clip.beginTime, clip.endTime, RecordedClipExporter.parseFileLengthKb(clip.sizeText))) " (video only)" else "",
             playError = null,
         )
     }
@@ -1053,6 +1098,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                             begin = clip.beginTime,
                             end = clip.endTime,
                             cacheDir = cache,
+                            fileSizeKb = RecordedClipExporter.parseFileLengthKb(clip.sizeText),
                             onProgress = { bytes ->
                                 _state.value = _state.value.copy(playProgressBytes = bytes)
                             },
@@ -1127,11 +1173,14 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     return@launch
                 }
                 val sid = ready.sessionId
-                val ch = camera?.channel ?: 0
+                val ch = focusedChannel
                 val clips = queryTimeRange(ready.transport, ready.channel, sid, ch, begin, end)
                 if (clips.isEmpty()) {
                     _state.value = _state.value.copy(playBuffering = false, playError = "No recordings in $startTime–$endTime on $date.")
                     return@launch
+                }
+                val videoOnly = clips.any {
+                    RecordedClipExporter.dropsAudio(it.beginTime, it.endTime, RecordedClipExporter.parseFileLengthKb(it.sizeText))
                 }
                 val finalFile = withContext(Dispatchers.IO) {
                     sdDownloadMutex.withLock {
@@ -1149,6 +1198,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     playUri = android.net.Uri.fromFile(finalFile).toString(),
                     playBuffering = false,
                     playError = null,
+                    playTitle = "$date $startTime–$endTime (approximate range)" + if (videoOnly) " (video only)" else "",
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1176,7 +1226,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
             downloadingClip = "range", downloadProgressBytes = 0,
             errorMessage = null, statusMessage = null, savedVideoUri = null, savedVideoLabel = null,
         )
-        viewModelScope.launch {
+        downloadJob = viewModelScope.launch {
             try {
                 val ready = ensurePlaybackSession()
                 if (ready == null) {
@@ -1184,11 +1234,14 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                     return@launch
                 }
                 val sid = ready.sessionId
-                val ch = camera?.channel ?: 0
+                val ch = focusedChannel
                 val clips = queryTimeRange(ready.transport, ready.channel, sid, ch, begin, end)
                 if (clips.isEmpty()) {
                     _state.value = _state.value.copy(downloadingClip = null, errorMessage = "No recordings in that range.")
                     return@launch
+                }
+                val videoOnly = clips.any {
+                    RecordedClipExporter.dropsAudio(it.beginTime, it.endTime, RecordedClipExporter.parseFileLengthKb(it.sizeText))
                 }
                 val result = withContext(Dispatchers.IO) {
                     sdDownloadMutex.withLock {
@@ -1208,7 +1261,8 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                 when (result) {
                     is SavedVideo.Success -> _state.value = _state.value.copy(
                         savedVideoUri = result.uri, savedVideoLabel = result.label,
-                        statusMessage = "Saved ${date} ${startTime}–${endTime}",
+                        statusMessage = "Saved ${date} ${startTime}–${endTime} (approximate range)" +
+                            if (videoOnly) " (video only — audio is not included in long exports)" else "",
                     )
                     is SavedVideo.Failure -> _state.value = _state.value.copy(errorMessage = result.reason)
                 }
@@ -1236,7 +1290,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
             h265
         }
         return clips.filter { clip ->
-            clip.endTime >= begin && clip.beginTime <= end
+            clip.endTime > begin && clip.beginTime < end
         }.sortedBy { it.beginTime }
     }
 
@@ -1250,11 +1304,26 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
     ): File {
         var totalBytes = 0L
         val partFiles = ArrayList<File>()
-        for (clip in clips) {
+        for (clip in clips.distinctBy { it.beginTime to it.endTime }) {
             val part = File(cacheDir, "part_${partFiles.size}.mp4")
-            exporter.exportToMp4(clip.fileName, clip.beginTime, clip.endTime, part) { bytes ->
-                onProgress(totalBytes + bytes)
-            }
+            // Hourly storage segments overlap the requested range. The device
+            // ignores time bounds in downloads (streams from the window start
+            // to the segment's end), so the requested window is applied on the
+            // remux side, and the transfer is bounded by the segment's
+            // FileLength-scaled budget. Duplicate query entries (same times,
+            // different stream tags) are deduped above.
+            val dlBegin = maxOf(clip.beginTime, rangeBegin)
+            val dlEnd = minOf(clip.endTime, rangeEnd)
+            exporter.exportToMp4(
+                fileName = clip.fileName,
+                fileBegin = clip.beginTime,
+                fileEnd = clip.endTime,
+                outFile = part,
+                onProgress = { bytes -> onProgress(totalBytes + bytes) },
+                trimBegin = dlBegin,
+                trimEnd = dlEnd,
+                fileSizeKb = RecordedClipExporter.parseFileLengthKb(clip.sizeText),
+            )
             totalBytes += part.length()
             onProgress(totalBytes)
             partFiles += part
@@ -1338,13 +1407,13 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
         }
         if (clip.fileName.isBlank()) return
         val cameraId = camera?.id ?: return
-        if (_state.value.playBuffering) {
-            _state.value = _state.value.copy(errorMessage = "Stop playback first, then download.")
+        if (_state.value.playBuffering || _state.value.downloadingClip != null) {
+            _state.value = _state.value.copy(errorMessage = "Another operation is in progress.")
             return
         }
         thumbPrefetchJob?.cancel()
         streamPlayJob?.cancel()
-        viewModelScope.launch {
+        downloadJob = viewModelScope.launch {
             _state.value = _state.value.copy(
                 downloadingClip = clip.fileName, downloadProgressBytes = 0,
                 errorMessage = null, statusMessage = null, savedVideoUri = null, savedVideoLabel = null,
@@ -1363,9 +1432,16 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                         val app = getApplication<Application>()
                         val exporter = RecordedClipExporter(ready.transport, ready.channel, ready.sessionId)
                         val temp = File(app.cacheDir, "recording_${System.currentTimeMillis()}.mp4")
-                        exporter.exportToMp4(clip.fileName, clip.beginTime, clip.endTime, temp) { bytes ->
-                            _state.value = _state.value.copy(downloadProgressBytes = bytes)
-                        }
+                        exporter.exportToMp4(
+                            fileName = clip.fileName,
+                            fileBegin = clip.beginTime,
+                            fileEnd = clip.endTime,
+                            outFile = temp,
+                            fileSizeKb = RecordedClipExporter.parseFileLengthKb(clip.sizeText),
+                            onProgress = { bytes ->
+                                _state.value = _state.value.copy(downloadProgressBytes = bytes)
+                            },
+                        )
                         val name = "icsee_${clip.beginTime.replace(Regex("[^0-9]"), "")}.mp4"
                         val saved = RecordedVideoStore.save(app, temp, name)
                         runCatching { temp.delete() }
@@ -1399,12 +1475,13 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
                             recordings = updated,
                             savedVideoUri = saved.uri,
                             savedVideoLabel = saved.label,
-                            statusMessage = "Saved to ${saved.label}",
+                            statusMessage = "Saved to ${saved.label}" + if (RecordedClipExporter.dropsAudio(clip.beginTime, clip.endTime, RecordedClipExporter.parseFileLengthKb(clip.sizeText))) " (video only)" else "",
                         )
                     }
                     is SavedVideo.Failure -> _state.value = _state.value.copy(errorMessage = saved.reason)
                 }
             }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
                 _state.value = _state.value.copy(errorMessage = it.message ?: "Download failed")
             }
             _state.value = _state.value.copy(downloadingClip = null)
@@ -1449,6 +1526,7 @@ class DeviceManagementViewModel(application: Application) : AndroidViewModel(app
 
     override fun onCleared() {
         ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
+        cancelFocusWork()
         releaseSession()
     }
 }

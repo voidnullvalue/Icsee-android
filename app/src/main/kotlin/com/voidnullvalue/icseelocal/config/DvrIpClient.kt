@@ -5,7 +5,12 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 
 data class UserAccount(
@@ -13,13 +18,63 @@ data class UserAccount(
     val passwordV2: String?,
 )
 
+/**
+ * Extracts the channel count from a CONFIG_GET response body. Accepts either
+ * a per-channel array under the config's own key ("ChannelTitle", numbered
+ * "Camera.Param" blocks, etc. -- a config key mapping to a JSON array) or the
+ * config envelope itself. A config key present with an EMPTY array counts as
+ * "no data" (null), not zero channels.
+ *
+ * Pure (kotlinx.serialization, no org.json) so it is unit-testable on the
+ * plain JVM like the other parsers in this codebase.
+ */
+fun parseChannelCount(jsonText: String): Int? {
+    return runCatching {
+        val json = Json.parseToJsonElement(jsonText).jsonObject
+        // Response convention (see PROTOCOL_STATUS.md): {"Name":"<config>",
+        // "<config>":<value>,"Ret":100,...}. Look for any config key whose
+        // value is a JSON array; that array's length is the channel count.
+        val reserved = setOf("Name", "Ret", "SessionID")
+        json.entries.asSequence()
+            .filter { it.key !in reserved }
+            .mapNotNull { (_, value) ->
+                (value as? JsonArray)?.takeIf { it.size in 1..64 }?.size
+            }
+            .firstOrNull()
+    }.getOrNull()
+}
+
+/**
+ * Channel count from the INFO_GET "SystemInfo" catalog: analog video inputs
+ * (`VideoInChannel`, absent on IP-only firmware) plus digital channels
+ * (`DigChannel`). Probed live on an NBD88X16S-KL-V3 hybrid NVR
+ * (V4.03.R11.C6380251) where every ChannelTitle/Camera.* config catalog
+ * answers Ret 607 -- SystemInfo's DigChannel=10 was the only channel-count
+ * source (see tools/live/probe_channels.py).
+ */
+fun parseChannelCountFromSystemInfo(jsonText: String): Int? {
+    return runCatching {
+        val info = Json.parseToJsonElement(jsonText).jsonObject["SystemInfo"]?.jsonObject
+            ?: return@runCatching null
+        fun intField(name: String): Int =
+            (info[name] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+        val analog = intField("VideoInChannel")
+        val digital = intField("DigChannel")
+        if (analog !in 0..64 || digital !in 0..64) return@runCatching null
+        (analog + digital).takeIf { it in 1..64 }
+    }.getOrNull()
+}
+
 class DvrIpClient(private val host: String, private val port: Int = 34567) {
     private companion object {
         const val TAG = "DvrIpClient"
         const val SOFIA_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
         const val MSG_LOGIN = 1000
         const val MSG_INFO_GET = 1020
+        const val MSG_INFO_GET_RESPONSE = 1021
         const val MSG_CONFIG_GET = 1042
+        const val MSG_CONFIG_GET_RESPONSE = 1043
+        const val MSG_OP_TIME_SETTING = 1450
         const val MSG_GET_RANDOM_USER = 1660
     }
 
@@ -102,7 +157,121 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
         }
     }
 
-    /** Logs in and returns the SessionID string (e.g. "0x00000010"), or null on failure. */
+    /**
+     * Asks the device how many video channels it has, for multi-channel
+     * NVR/PVR registrators. Uses the same generic CONFIG_GET (1042) mechanism
+     * already live-confirmed for other config catalogs (see PROTOCOL_STATUS.md
+     * "Generic Config Get/Set"), but the "ChannelTitle" / "Camera.Param"
+     * catalog names themselves are NOT live-confirmed in this repo's docs --
+     * callers must tolerate a null result and fall back to manual entry.
+     *
+     * Tries "ChannelTitle" first (one entry per channel on Xiongmai firmware),
+     * then "Camera.Param" (one param block per channel on multi-channel
+     * devices).
+     */
+    suspend fun queryChannelCount(username: String, password: String): Int? = withContext(Dispatchers.IO) {
+        try {
+            val socket = Socket(host, port)
+            socket.soTimeout = 8000
+            try {
+                val sessionIdStr = login(socket, username, password)
+                    ?: return@withContext null
+                val sid = sessionIdStr.removePrefix("0x").toLong(16).toInt()
+
+                for (configName in listOf("ChannelTitle", "Camera.Param")) {
+                    val response = configGet(socket, sid, sessionIdStr, configName) ?: continue
+                    parseChannelCount(response)?.let { return@withContext it }
+                }
+                // Hybrid NVR firmware without the Camera.*/ChannelTitle config
+                // catalogs (they all answer Ret 607) still exposes the channel
+                // count in the SystemInfo info catalog (VideoInChannel +
+                // DigChannel).
+                val sysInfo = infoGet(socket, sid, sessionIdStr, "SystemInfo") ?: return@withContext null
+                parseChannelCountFromSystemInfo(sysInfo)?.let { return@withContext it }
+                null
+            } finally {
+                socket.close()
+                // Same teardown courtesy as the settings screen's testConnection.
+                delay(500)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception querying channel count: ${e.message}", e)
+            null
+        }
+    }
+
+    /**
+     * Sets the device clock to the phone's current local time (`OPTimeSetting`,
+     * msg 1450, standalone connection). Returns the time string that was set,
+     * or null on login/command failure. Deliberately explicit-only: callers
+     * must never run this automatically (overwriting an NTP-managed NVR clock
+     * is a user-visible surprise).
+     */
+    suspend fun setDeviceTime(username: String, password: String): String? = withContext(Dispatchers.IO) {
+        try {
+            val socket = Socket(host, port)
+            socket.soTimeout = 8000
+            try {
+                val sessionIdStr = login(socket, username, password)
+                    ?: return@withContext null
+                val sid = sessionIdStr.removePrefix("0x").toLong(16).toInt()
+                val now = java.text.SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss", java.util.Locale.US,
+                ).format(java.util.Date())
+                val json = "{\"Name\":\"OPTimeSetting\",\"OPTimeSetting\":\"$now\",\"SessionID\":\"$sessionIdStr\"}"
+                socket.getOutputStream().write(
+                    encodeFrame(sid, 1, MSG_OP_TIME_SETTING, json.toByteArray() + byteArrayOf(0x0a, 0x00)),
+                )
+                socket.getOutputStream().flush()
+                val frame = decodeFrame(socket) ?: return@withContext null
+                val ret = JSONObject(frame.payload).optInt("Ret", -1)
+                if (ret == 100) now else null
+            } finally {
+                socket.close()
+                delay(500)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception setting device time: ${e.message}", e)
+            null
+        }
+    }
+
+    /** One CONFIG_GET round-trip; returns the response payload text or null. */
+    private fun configGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
+        val queryJson = JSONObject().apply {
+            put("Name", name)
+            put("SessionID", sessionIdStr)
+        }
+        socket.getOutputStream().write(
+            encodeFrame(sid, 1, MSG_CONFIG_GET, queryJson.toString().toByteArray() + byteArrayOf(0x0a, 0x00)),
+        )
+        socket.getOutputStream().flush()
+        val frame = decodeFrame(socket) ?: return null
+        // Configuration responses can contain private device data. Do not log payloads.
+        // CONFIG_GET_RESPONSE is 1043; anything else (e.g. an error frame) is not a config body.
+        if (frame.msgId != MSG_CONFIG_GET_RESPONSE) return null
+        val response = JSONObject(frame.payload)
+        return frame.payload.takeIf { response.optString("Name") == name && response.optInt("Ret", -1) == 100 }
+    }
+
+    /** One INFO_GET round-trip; returns the response payload text or null. */
+    private fun infoGet(socket: Socket, sid: Int, sessionIdStr: String, name: String): String? {
+        val queryJson = JSONObject().apply {
+            put("Name", name)
+            put("SessionID", sessionIdStr)
+        }
+        socket.getOutputStream().write(
+            encodeFrame(sid, 1, MSG_INFO_GET, queryJson.toString().toByteArray() + byteArrayOf(0x0a, 0x00)),
+        )
+        socket.getOutputStream().flush()
+        val frame = decodeFrame(socket) ?: return null
+        if (frame.msgId != MSG_INFO_GET_RESPONSE) return null
+        val response = JSONObject(frame.payload)
+        return frame.payload.takeIf { response.optString("Name") == name && response.optInt("Ret", -1) == 100 }
+    }
+
+    /**
+     * Logs in and returns the SessionID string (e.g. "0x00000010"), or null on failure. */
     private fun login(socket: Socket, username: String, password: String): String? {
         val loginRequestJson = JSONObject().apply {
             put("EncryptType", "MD5")
@@ -179,17 +348,19 @@ class DvrIpClient(private val host: String, private val port: Int = 34567) {
     private data class DvrFrame(val msgId: Int, val payload: String)
 
     private fun decodeFrame(socket: Socket): DvrFrame? {
+        val input = java.io.DataInputStream(socket.getInputStream())
         val header = ByteArray(20)
-        if (socket.getInputStream().read(header) != 20) return null
+        try { input.readFully(header) } catch (_: java.io.EOFException) { return null }
+        if (header[0] != 0xFF.toByte()) return null
 
         val buffer = ByteBuffer.wrap(header).apply { order(ByteOrder.LITTLE_ENDIAN) }
         buffer.position(14) // Skip to msgId (offset 14-15)
         val msgId = buffer.short.toInt() and 0xFFFF
         val payloadLen = buffer.int
 
+        if (payloadLen !in 0..com.voidnullvalue.icseelocal.dvrip.DvripHeader.MAX_PAYLOAD_LEN) return null
         val payload = ByteArray(payloadLen)
-        val read = socket.getInputStream().read(payload)
-        if (read != payloadLen) return null
+        try { input.readFully(payload) } catch (_: java.io.EOFException) { return null }
 
         return DvrFrame(msgId, String(payload.dropLastWhile { it == 0.toByte() }.toByteArray()))
     }

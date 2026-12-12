@@ -9,6 +9,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -76,15 +77,34 @@ class DvripConfigChannel(
             coroutineScope {
                 // Subscribe before sending -- avoids the race where the response
                 // arrives before we start collecting (see DvripLoginNegotiator).
+                // Matching by response message id alone is not enough: several
+                // configs share one response id (SystemInfo and StorageInfo both
+                // answer on 1021), so two overlapping poll cycles can receive
+                // each other's replies. Each response envelope carries the
+                // config name in its "Name" field -- parse the JSON and compare
+                // that field directly (a substring match against the raw payload
+                // can false-positive on data that embeds another config's name).
                 val responseDeferred = async(start = CoroutineStart.UNDISPATCHED) {
-                    transport.incomingFrames.filter { it.header.messageId == responseMessageId }.first()
+                    transport.incomingFrames
+                        .filter { it.header.messageId == responseMessageId }
+                        .mapNotNull { frame ->
+                            val decoded = commandChannel.decodeResponse(frame)
+                            val obj = decoded?.let {
+                                runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull()
+                            }
+                            val responseName = (obj?.get("Name") as? JsonPrimitive)?.content
+                            if (responseName == name) decoded else null
+                        }
+                        .first()
                 }
                 commandChannel.sendJson(requestMessageId, buildEnvelope(name, value))
                 responseDeferred.await()
             }
         } ?: return ConfigResult.Failure(name, ret = null, raw = "timeout waiting for response $responseMessageId")
 
-        val text = commandChannel.decodeResponse(result) ?: return ConfigResult.Failure(name, ret = null, raw = null)
+        // `result` is the decoded JSON payload of the response whose Name
+        // field matched `name` (see the subscription above).
+        val text = result
         val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
             ?: return ConfigResult.Failure(name, ret = null, raw = text)
         val ret = (obj["Ret"] as? JsonPrimitive)?.content?.toIntOrNull()

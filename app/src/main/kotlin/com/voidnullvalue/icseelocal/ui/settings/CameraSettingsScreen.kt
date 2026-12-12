@@ -2,6 +2,7 @@ package com.voidnullvalue.icseelocal.ui.settings
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -18,6 +19,7 @@ import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -30,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -98,6 +101,54 @@ fun CameraSettingsScreen(
                 label = { Text("Channel") },
                 modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
             )
+            // Multi-channel NVR/PVR: the device is ONE entry whose channel
+            // count the swipe pager expands into pages. Detect asks the
+            // device via CONFIG_GET; the catalogs it uses are not
+            // live-confirmed, so the field stays manually editable as the
+            // fallback.
+            Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = state.channelCount,
+                    onValueChange = { v -> viewModel.update { it.copy(channelCount = v.filter { c -> c.isDigit() }.take(2)) } },
+                    label = { Text("Channels") },
+                    modifier = Modifier.width(140.dp).padding(end = 8.dp),
+                )
+                // Detect needs a real account: probing admin/blank is
+                // pointless on a provisioned device and can trip the
+                // camera's login-rate lockout before the real login runs.
+                val detectEnabled = !state.detecting &&
+                    state.username.isNotBlank() &&
+                    !state.username.equals("admin", ignoreCase = true)
+                OutlinedButton(onClick = { viewModel.detectChannels() }, enabled = detectEnabled) {
+                    if (state.detecting) {
+                        CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("Detect")
+                    }
+                }
+            }
+            val detectHint = when {
+                state.username.isBlank() -> "Detect needs a username (entered below)."
+                state.username.equals("admin", ignoreCase = true) ->
+                    "Detect needs a non-admin account (the factory admin can't query channels)."
+                else -> null
+            }
+            detectHint?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                )
+            }
+            state.detectResult?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                )
+            }
             OutlinedTextField(
                 value = state.username,
                 onValueChange = { v -> viewModel.update { it.copy(username = v) } },

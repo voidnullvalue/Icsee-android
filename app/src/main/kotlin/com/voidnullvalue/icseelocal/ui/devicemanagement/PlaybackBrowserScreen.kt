@@ -88,9 +88,12 @@ fun PlaybackBrowserScreen(
 ) {
     val state by viewModel.state.collectAsState()
 
-    LaunchedEffect(Unit) {
-        viewModel.refreshTime()
-        viewModel.loadAllRecordings()
+    LaunchedEffect(state.connectionState) {
+        if (state.connectionState is com.voidnullvalue.icseelocal.model.ConnectionState.Authenticated &&
+            state.recordings == null && !state.recordingsQuerying) {
+            viewModel.refreshTime()
+            viewModel.loadAllRecordings()
+        }
     }
 
     val all = state.recordings.orEmpty()
@@ -105,9 +108,6 @@ fun PlaybackBrowserScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
                 Button(onClick = { viewModel.loadAllRecordings() }, enabled = !state.recordingsQuerying) {
                     Text(if (state.recordingsQuerying) "Loading…" else "Refresh")
-                }
-                OutlinedButton(onClick = { viewModel.setCameraClock() }, enabled = !state.busy) {
-                    Text("Set clock")
                 }
             }
             state.deviceTime?.let {

@@ -9,8 +9,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.util.UnstableApi
+import com.voidnullvalue.icseelocal.storage.AppSettingsStore
+import com.voidnullvalue.icseelocal.ui.appsettings.AppSettingsScreen
 import com.voidnullvalue.icseelocal.ui.blepairing.BlePairingScreen
 import com.voidnullvalue.icseelocal.ui.cameralist.CameraListScreen
 import com.voidnullvalue.icseelocal.ui.devicemanagement.ConfigEditorScreen
@@ -37,6 +41,9 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var pipEligible: Boolean = false
 
+    @Volatile
+    private var pipEnabledBySetting: Boolean = true
+
     fun setPipEligible(eligible: Boolean) {
         pipEligible = eligible
         if (Build.VERSION.SDK_INT >= 26) {
@@ -57,7 +64,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun enterPipIfEligible(): Boolean {
-        if (!pipEligible || Build.VERSION.SDK_INT < 26) return false
+        if (!pipEnabledBySetting || !pipEligible || Build.VERSION.SDK_INT < 26) return false
         return try {
             enterPictureInPictureMode(buildPipParams())
         } catch (_: IllegalStateException) {
@@ -81,6 +88,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // The user-facing PiP toggle lives in app settings; mirror it into a
+        // volatile flag so onUserLeaveHint (called off the compose tree) can
+        // consult it without touching DataStore on the system callback path.
+        lifecycleScope.launch {
+            AppSettingsStore(applicationContext).pipEnabled.collect { enabled ->
+                pipEnabledBySetting = enabled
+            }
+        }
         setContent {
             IcseeTheme {
                 val nav = rememberNavStack()
@@ -90,32 +105,36 @@ class MainActivity : ComponentActivity() {
                 val deviceManagementViewModel: DeviceManagementViewModel = viewModel()
 
                 val screen = nav.current
-                val liveFamilyCameraId = when (val s = screen) {
-                    is Screen.LiveControl -> s.cameraId
-                    is Screen.Diagnostics -> s.cameraId
+                // Family keys include the channel index so opening a different
+                // channel of the same multi-channel device re-acquires with the
+                // right channel (the session registry still reuses the login).
+                data class Family(val cameraId: String, val channelIndex: Int)
+                val liveFamily: Family? = when (val s = screen) {
+                    is Screen.LiveControl -> Family(s.cameraId, s.channelIndex)
+                    is Screen.Diagnostics -> Family(s.cameraId, s.channelIndex)
                     else -> null
                 }
-                val deviceManagementFamilyCameraId = when (val s = screen) {
+                val deviceManagementFamily: Family? = when (val s = screen) {
                     // Live also holds the device-mgmt session so recordings can
                     // load under the stream without navigating away.
-                    is Screen.LiveControl -> s.cameraId
-                    is Screen.DeviceManagement -> s.cameraId
-                    is Screen.ConfigEditor -> s.cameraId
-                    is Screen.ImageSettings -> s.cameraId
-                    is Screen.PlaybackBrowser -> s.cameraId
+                    is Screen.LiveControl -> Family(s.cameraId, s.channelIndex)
+                    is Screen.DeviceManagement -> Family(s.cameraId, 0)
+                    is Screen.ConfigEditor -> Family(s.cameraId, 0)
+                    is Screen.ImageSettings -> Family(s.cameraId, 0)
+                    is Screen.PlaybackBrowser -> Family(s.cameraId, s.channelIndex)
                     else -> null
                 }
 
-                LaunchedEffect(liveFamilyCameraId) {
-                    if (liveFamilyCameraId != null) {
-                        liveControlViewModel.enterFocus(liveFamilyCameraId)
+                LaunchedEffect(liveFamily) {
+                    if (liveFamily != null) {
+                        liveControlViewModel.enterFocus(liveFamily.cameraId, liveFamily.channelIndex)
                     } else {
                         liveControlViewModel.leaveFocus()
                     }
                 }
-                LaunchedEffect(deviceManagementFamilyCameraId) {
-                    if (deviceManagementFamilyCameraId != null) {
-                        deviceManagementViewModel.enterFocus(deviceManagementFamilyCameraId)
+                LaunchedEffect(deviceManagementFamily) {
+                    if (deviceManagementFamily != null) {
+                        deviceManagementViewModel.enterFocus(deviceManagementFamily.cameraId, deviceManagementFamily.channelIndex)
                     } else {
                         deviceManagementViewModel.leaveFocus()
                     }
@@ -129,6 +148,7 @@ class MainActivity : ComponentActivity() {
                         onAddDiscovered = { beacon -> nav.push(Screen.CameraSettings(null, prefillBeacon = beacon)) },
                         onPairBluetooth = { nav.push(Screen.BlePairing) },
                         onOpenSettings = { id -> nav.push(Screen.CameraSettings(id)) },
+                        onOpenAppSettings = { nav.push(Screen.AppSettings) },
                     )
                     is Screen.CameraSettings -> CameraSettingsScreen(
                         cameraId = current.cameraId,
@@ -138,19 +158,45 @@ class MainActivity : ComponentActivity() {
                     )
                     is Screen.LiveControl -> LiveControlWithAvTalk(
                         cameraId = current.cameraId,
-                        onOpenDiagnostics = { nav.push(Screen.Diagnostics(current.cameraId)) },
-                        onOpenDeviceManagement = { nav.push(Screen.DeviceManagement(current.cameraId)) },
-                        onOpenImageSettings = { nav.push(Screen.ImageSettings(current.cameraId)) },
+                        channelIndex = current.channelIndex,
+                        // Menu/navigation targets follow the camera the user has
+                        // SWIPED to (viewModel state), not the nav stack's
+                        // original camera — the pager changed it.
+                        onOpenDiagnostics = {
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            val channel = liveControlViewModel.currentChannelIndex
+                            nav.replaceTop(Screen.LiveControl(id, channel))
+                            nav.push(Screen.Diagnostics(id, channel))
+                        },
+                        onOpenDeviceManagement = {
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            nav.replaceTop(Screen.LiveControl(id, liveControlViewModel.currentChannelIndex))
+                            nav.push(Screen.DeviceManagement(id))
+                        },
+                        onOpenImageSettings = {
+                            val id = liveControlViewModel.currentCameraId ?: current.cameraId
+                            nav.replaceTop(Screen.LiveControl(id, liveControlViewModel.currentChannelIndex))
+                            nav.push(Screen.ImageSettings(id))
+                        },
                         onOpenMotionDetect = {
+                            nav.replaceTop(Screen.LiveControl(liveControlViewModel.currentCameraId ?: current.cameraId, liveControlViewModel.currentChannelIndex))
                             nav.push(
                                 Screen.ConfigEditor(
-                                    current.cameraId,
+                                    liveControlViewModel.currentCameraId ?: current.cameraId,
                                     "Detect.MotionDetect",
                                     "Motion detection",
                                 ),
                             )
                         },
-                        onOpenFullRecordings = { nav.push(Screen.PlaybackBrowser(current.cameraId)) },
+                        onOpenFullRecordings = {
+                            nav.replaceTop(Screen.LiveControl(liveControlViewModel.currentCameraId ?: current.cameraId, liveControlViewModel.currentChannelIndex))
+                            nav.push(
+                                Screen.PlaybackBrowser(
+                                    liveControlViewModel.currentCameraId ?: current.cameraId,
+                                    liveControlViewModel.currentChannelIndex,
+                                ),
+                            )
+                        },
                         onBack = { nav.pop() },
                         liveControlViewModel = liveControlViewModel,
                         deviceManagementViewModel = deviceManagementViewModel,
@@ -182,6 +228,9 @@ class MainActivity : ComponentActivity() {
                     )
                     is Screen.CameraGrid -> CameraGridScreen(
                         onOpenLive = { id -> nav.push(Screen.LiveControl(id)) },
+                        onBack = { nav.pop() },
+                    )
+                    is Screen.AppSettings -> AppSettingsScreen(
                         onBack = { nav.pop() },
                     )
                 }
