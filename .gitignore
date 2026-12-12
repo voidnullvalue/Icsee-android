@@ -25,3 +25,5 @@ tools/pcap/*.jsonl
 .DS_Store
 __pycache__/
 tools/live/recording_prefix.bin
+
+.kotlin/

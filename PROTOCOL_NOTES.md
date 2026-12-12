@@ -599,3 +599,64 @@ provisioning history, and no captured ACK. See
 `config/XiongmaiCrypto.kt`/`config/DvrIpClient.kt` and the
 `[[project-icsee-random-user-decryption]]` memory. Security implications are
 in `SECURITY.md`.
+
+
+## Recording overhaul evidence and timing
+
+The overhaul does not constitute a new physical-camera observation. Historical
+capture findings above remain historical. Read
+[the audit ledger](docs/recordings/AUDIT.md),
+[architecture](docs/recordings/ARCHITECTURE.md) and
+[firmware matrix](docs/recordings/COMPATIBILITY.md) before hardware testing.
+
+Inspected OpenIPC/python-dvr commit
+`ab1791098ae7ec0a6663e78c7440bf885fac528e` includes interface/configuration and
+media-frame format PDFs. The interface protocol assigns PLAY_REQ/RSP 1420/1421,
+PLAY_DATA 1422, PLAY_EOF 1423, PLAY_CLAIM/RSP 1424/1425, DOWNLOAD_DATA 1426.
+The Python implementation uses Claim with ByName, then Start/Stop or
+DownloadStart/DownloadStop. The configuration PDF lists Pause, Locate, Fast,
+Slow and Download Continue, but their parameter semantics and device support
+are not established here. The implementation does not invent Seek/Resume actions.
+
+The frame-format PDF documents FC's 16-byte header: T codec in bits 0–3,
+width extension bits 4–5, height extension bits 6–7; F frame rate in bits 0–4;
+W/H low bytes in units of eight pixels; packed date/time and LE video length.
+FD has an eight-byte header with LE video length. FA has an eight-byte header
+with codec, sample-rate code and LE 16-bit length; 0x0E / 0x02 is G.711 A-law
+at 8 kHz. F9 metadata is never decoder input. OpenIPC additionally identifies
+codec value 3 as HEVC; that extension is implementation evidence, not a claim
+that the older frame PDF specifies HEVC. A complete video wrapper, rather than
+one VCL NAL, is the picture boundary, preserving multiple slices.
+
+Packed time has whole-second resolution and no timezone. Intermediate pictures
+use frame cadence anchored to device seconds, with explicit timing confidence.
+No byte offset proves elapsed recording time, and a byte limit or idle timeout
+never proves export completeness. A bounded export stops once independently
+anchored media cadence covers the selected end; whole-file natural completion
+also checks actual coverage. Leading keyframe alignment is disclosed (up to five
+seconds). Missing or contradictory framing/timing fails instead of fabricating
+precise positions. B-picture ordering and timestamp ambiguities need physical
+firmware validation.
+
+A separately owned playback connection reuses the registry's authenticated
+session and monotonic sequence without another login. Independent monitor
+connections were observed historically; applying this to playback remains a
+hardware-validation item. Every operation closes its socket on cancellation;
+there is no shared-control media heuristic accepting arbitrary Annex-B payloads.
+
+### Recording observations from authorized USB regression (2026-12-11)
+
+Firmware `V5.11.R02.000809V1.10010.346837.0000010` returned a successful
+bare OPTimeQuery value and OPFileQuery no-files Ret:119 with Name:"". Responses
+retained the authenticated header session and expected response message ID.
+Time-positioned recording data could start inside a media unit; bounded search
+for a validated FC configuration recovered both native 1422 and download 1426
+playback. Native ByName + StartTime rendered HEVC/G.711 on an owned media socket
+without another authenticated login for each seek. This does not verify ByTime,
+Locate, Pause, reverse, or other undocumented action parameters.
+
+A 16-second requested download export completed by media coverage after about
+3.08 MB, including declared keyframe preroll; a newest partial recording failed
+coverage and was not published. These observations apply only to this profile.
+See [ADB regression](docs/recordings/ADB_REGRESSION.md) for measurements and
+limitations. No raw media, credentials, or packet captures are committed.

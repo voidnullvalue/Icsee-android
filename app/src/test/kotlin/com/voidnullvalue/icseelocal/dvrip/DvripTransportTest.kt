@@ -21,6 +21,28 @@ import java.net.ServerSocket
 class DvripTransportTest {
 
     @Test
+    fun `immediate close releases every accepted socket even before the reader starts`() = runBlocking {
+        ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5000
+            val peer = async(Dispatchers.IO) {
+                repeat(40) {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 5000
+                        assertEquals(-1, socket.getInputStream().read())
+                    }
+                }
+            }
+            repeat(40) {
+                val transport = DvripTransport("127.0.0.1", server.localPort)
+                transport.connect()
+                transport.close()
+                assertFalse(transport.isConnected)
+            }
+            withTimeout(5000) { peer.await() }
+        }
+    }
+
+    @Test
     fun `connects, sends a frame, and the server observes the exact bytes`() = runBlocking {
         val server = ServerSocket(0)
         val serverJob = async(Dispatchers.IO) {

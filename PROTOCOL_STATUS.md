@@ -70,19 +70,21 @@ This document tracks which protocol features have been live-confirmed against re
   Request MUST include `"Event":"*"` or the camera returns `Ret:119` with no
   list. Response is an `OPFileQuery` array of BeginTime/EndTime/FileName/
   FileLength (FileLength is ~KB blocks, not bytes).
-- Recorded-video **playback/download — SOLVED, live-confirmed 2026-07-09.** The
+- Recorded-video **historical download/remux observation, 2026-07-09.** The
   media-byte "gap" was a wrong codec guess, not a real blocker: recorded clips
   are **HEVC/H.265**, not H.264 (the old analysis searched for H.264 start codes
   and found none). Sequence (per OpenIPC/python-dvr): `OPPlayBack` **Claim on msg
   1424**, then **DownloadStart on msg 1420**; file bytes stream on **msg 1426**
   until a zero-length frame terminates; `DownloadStop` on 1420. The downloaded
   `.h264` file is HEVC wrapped in XM private NALs (`00 00 01` + marker
-  `F9/FA/FC/FD` = reserved HEVC types 124–126 that decoders ignore); the real
+  `F9/FA/FC/FD` = marker bytes corresponding to HEVC types 60–63 that decoders ignore); the real
   NALs are VPS(32)/SPS(33)/PPS(34)/IDR(19)/TRAIL(0,1). Strip the wrapper NALs →
   clean HEVC that decodes directly (confirmed: pulled a clip, decoded to MP4,
   correct scene + OSD timestamp). Sensor is 2304×2592 (stacked dual-view).
-  In-app: `video/RecordedClipExporter` downloads + remuxes to MP4 (MediaMuxer)
-  for ExoPlayer. Repro tooling: `tools/live/sdcard_probe.py`, `sdcard_download.py`.
+  The former full-download exporter is superseded by `recordings/`. Native
+  incremental playback and coverage-bounded exports require separate hardware
+  validation; see [recording compatibility](docs/recordings/COMPATIBILITY.md).
+  Repro tooling: `tools/live/sdcard_probe.py`, `sdcard_download.py`.
 
 ## AVTalk phone-to-camera broadcasting — VERIFIED
 
@@ -144,3 +146,13 @@ See [`AVTALK.md`](AVTALK.md) for the focused protocol/implementation notes. Cred
 - **Discovery no longer authenticates**: the subnet sweep discriminator is now a
   msg-1010 pre-login negotiate (answered by msg 1011 with no login), not a msg-1000
   login, and already-saved camera IPs are skipped entirely.
+
+## Recording regression update — 2026-12-11
+
+One authorized physical profile now renders native and progressive download
+recordings with HEVC/G.711 on Pixel 6 / Android 16. Bare time and empty-name
+no-files response compatibility and bounded startup synchronization were verified.
+A camera export passed desktop HEVC/AAC decoding. This is partial hardware
+validation, with incomplete newest-file behavior unresolved; it does not establish
+compatibility with the issue's IPC/NVR profiles. See
+[ADB_REGRESSION.md](docs/recordings/ADB_REGRESSION.md).

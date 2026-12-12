@@ -60,6 +60,8 @@ class DvripTransport(
      * continue it; defaults to a private counter for standalone use.
      */
     private val sequence: AtomicLong = AtomicLong(0),
+    private val incomingBufferFrames: Int = 256,
+    private val maxPayloadBytes: Int = DvripHeader.MAX_PAYLOAD_LEN,
 ) {
     private var socket: Socket? = null
     private val writeMutex = Mutex()
@@ -73,21 +75,31 @@ class DvripTransport(
 
     private val _incomingFrames = MutableSharedFlow<DvripFrame>(
         replay = 0,
-        extraBufferCapacity = 256,
+        extraBufferCapacity = incomingBufferFrames,
     )
     val incomingFrames: SharedFlow<DvripFrame> = _incomingFrames.asSharedFlow()
 
     val isConnected: Boolean get() = socket != null && !closed.get()
 
     /** Connects and starts this transport's owned receive loop; returns once the socket is open. */
-    suspend fun connect() = withContext(Dispatchers.IO) {
-        check(socket == null) { "DvripTransport instances are single-use; create a new one per connection" }
+    suspend fun connect() = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { continuation ->
+        check(socket == null && !closed.get()) { "DvripTransport instances are single-use; create a new one per connection" }
         val s = Socket()
-        s.connect(InetSocketAddress(host, port), connectTimeoutMillis)
-        s.soTimeout = readPollTimeoutMillis
-        s.tcpNoDelay = true
         socket = s
-        receiveJob = ownerScope.launch { receiveLoop(s) }
+        val worker = ownerScope.launch {
+            try {
+                s.connect(InetSocketAddress(host, port), connectTimeoutMillis)
+                s.soTimeout = readPollTimeoutMillis
+                s.tcpNoDelay = true
+                if (!continuation.isActive || closed.get()) { s.close(); return@launch }
+                receiveJob = ownerScope.launch { receiveLoop(s) }
+                continuation.resumeWith(Result.success(Unit))
+            } catch (e: Exception) {
+                runCatching { s.close() }
+                if (continuation.isActive) continuation.resumeWith(Result.failure(e))
+            }
+        }
+        continuation.invokeOnCancellation { close(); worker.cancel() }
     }
 
     /** Next value of the (possibly session-shared) monotonic sequence counter. */
@@ -144,9 +156,14 @@ class DvripTransport(
      * idleness as failure. Connection liveness is the keepalive task's job.
      */
     private suspend fun receiveLoop(s: Socket) {
-        val assembler = DvripFrameAssembler()
+        val assembler = DvripFrameAssembler(maxPayloadBytes)
         val buf = ByteArray(65536)
-        val input = s.getInputStream()
+        val input = try {
+            s.getInputStream()
+        } catch (e: IOException) {
+            if (!closed.get()) _stats.update { it.copy(lastError = "read failed: ${e.message}") }
+            return
+        }
         while (kotlin.coroutines.coroutineContext.isActive && !closed.get()) {
             val n = try {
                 input.read(buf)
