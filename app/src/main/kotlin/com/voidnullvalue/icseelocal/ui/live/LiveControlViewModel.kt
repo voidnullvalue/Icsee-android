@@ -39,6 +39,7 @@ import com.voidnullvalue.icseelocal.video.VideoStats
 import com.voidnullvalue.icseelocal.video.VideoStreamController
 import java.io.File
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -88,10 +89,9 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
      */
     @UnstableApi
     fun loadCamera(entry: PagerEntry) {
-        val current = _currentEntry.value
-        if (current?.camera?.id == entry.camera.id && current.channelIndex == entry.channelIndex) return
+        if (!inFocus) return
+        if (isCurrentOrLoading(entry.camera.id, entry.channelIndex)) return
         load(entry.camera.id, entry.channelIndex)
-        _currentEntry.value = entry
     }
 
     private var sessionManager: CameraSessionManager? = null
@@ -131,6 +131,19 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
 
     /** In-flight camera load; cancelled and superseded on every new load. */
     private var loadJob: Job? = null
+    private var requestedCameraId: String? = null
+    private var requestedChannelIndex = 0
+
+    private fun isCurrentOrLoading(cameraId: String, channelIndex: Int): Boolean =
+        requestedCameraId == cameraId && requestedChannelIndex == channelIndex &&
+            (loadJob?.isActive == true ||
+                (held?.id == cameraId && activeChannelIndex == channelIndex))
+
+    private fun cancelPendingLoad() {
+        loadGeneration.incrementAndGet()
+        loadJob?.cancel()
+        loadJob = null
+    }
     private val loadGeneration = java.util.concurrent.atomic.AtomicInteger()
 
     // The camera we currently hold a registry acquire for (null = not holding).
@@ -254,10 +267,12 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     fun setStreamType(type: StreamType) {
         val found = _camera.value ?: return
         if (found.streamType == type) return
+        val generation = loadGeneration.get()
         viewModelScope.launch {
             val updated = found.copy(streamType = type)
             val creds = store.credentialsFor(found.id)
             store.save(updated, creds)
+            if (loadGeneration.get() != generation || held?.id != found.id) return@launch
             _camera.value = updated
             val credentials = creds ?: CameraCredentials("", "")
             rtspPlayer.start(
@@ -513,7 +528,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         // Returning from a Live-family sub-screen (Diagnostics etc.): the camera
         // is already loaded (possibly swiped to another one) — keep it, never
         // reset back to the nav stack's original camera.
-        if (_camera.value?.id == cameraId) return
+        if (isCurrentOrLoading(cameraId, channelIndex)) return
         load(cameraId, channelIndex)
     }
 
@@ -526,6 +541,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     @UnstableApi
     fun leaveFocus() {
         inFocus = false
+        cancelPendingLoad()
         releaseSession()
     }
 
@@ -537,7 +553,8 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
     fun load(cameraId: String, channelIndex: Int = 0) {
         // Channel override for multi-channel devices: every `found.channel`
         // below is offset by it (0 for ordinary cameras).
-        activeChannelIndex = channelIndex
+        requestedCameraId = cameraId
+        requestedChannelIndex = channelIndex
         // Rapid swiping fires overlapping loads; a superseded load must never
         // touch the session (its releaseSession would tear down the newer
         // camera's stream). Cancel the previous load and bail out of stale
@@ -554,10 +571,14 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
                 releaseSession()
                 if (loadGeneration.get() != gen) return@launch
 
+                activeChannelIndex = channelIndex
                 _camera.value = found
+                _currentEntry.value = PagerEntry(found, channelIndex)
                 _presetThumbPaths.value = presetThumbs.forCamera(found.id)
                 val credentials = try {
                     store.credentialsFor(cameraId) ?: CameraCredentials("", "")
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     // Credential decryption failure -- use empty credentials
                     // (user can re-test to verify actual credentials work)
@@ -583,8 +604,12 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
                     // RTSP startup failure is not fatal; DVRIP session can still work
                 }
 
+                if (loadGeneration.get() != gen) return@launch
                 acquireSession(found, credentials)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (loadGeneration.get() != gen) return@launch
                 // Catastrophic failure -- transition to failed state
                 _connectionState.value = ConnectionState.Failed("Failed to load camera: ${e.message}")
             }
@@ -638,6 +663,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         wiredSessionId = null
         rtspPlayer.stop()
         sessionManager = null
+        _connectionState.value = ConnectionState.Disconnected
         registry.release(camera.host, camera.dvripPort)
     }
 
@@ -936,6 +962,7 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         // registry's grace window means a quick unlock (re-acquire before it expires)
         // reuses the live socket with zero new logins; a long absence tears it down.
         // inFocus is left as-is so onStart knows whether to bring it back.
+        cancelPendingLoad()
         releaseSession()
     }
 
@@ -944,33 +971,14 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
         // Re-acquire only if a Live-family screen is still the one in focus -- NOT
         // merely because this (Activity-scoped) ViewModel is still alive. `held`
         // guards against re-acquiring a session we never released.
-        if (!inFocus || held != null) return
-        val found = _camera.value ?: return
-        viewModelScope.launch {
-            val credentials = try {
-                store.credentialsFor(found.id) ?: CameraCredentials("", "")
-            } catch (e: Exception) {
-                CameraCredentials("", "")
-            }
-            try {
-                rtspPlayer.start(
-                    host = found.host,
-                    port = found.rtspPort,
-                    username = credentials.username,
-                    password = credentials.password,
-                    channel = found.channel + activeChannelIndex + 1,
-                    mainStream = found.streamType == StreamType.MAIN,
-                    preferFactoryRtspAccount = found.rtspFallbackEnabled,
-                )
-            } catch (e: Exception) {
-                // RTSP restart failure is not fatal
-            }
-            acquireSession(found, credentials)
-        }
+        if (!inFocus || held != null || loadJob?.isActive == true) return
+        val id = requestedCameraId ?: _camera.value?.id ?: return
+        load(id, requestedChannelIndex)
     }
 
     @UnstableApi
     override fun onCleared() {
+        cancelPendingLoad()
         if (_recording.value) stopRecording()
         releaseSession()
         rtspPlayer.release()

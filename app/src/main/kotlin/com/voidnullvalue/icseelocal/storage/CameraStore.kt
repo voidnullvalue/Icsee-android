@@ -174,17 +174,14 @@ internal fun List<StoredCamera>.mergeChannelChildren(): List<StoredCamera> {
         val n = childChannel[child.id] ?: 0
         // child n (1-based channel index n) means the parent covers n channels;
         // only a channelCount increase is ever applied.
-        if (n > parent.channelCount) {
-            // Inherit the child's credentials when the parent has none.
-            val mergedParent = parent.copy(
-                channelCount = n,
-                credentialIvBase64 = parent.credentialIvBase64 ?: child.credentialIvBase64,
-                credentialCiphertextBase64 = parent.credentialCiphertextBase64 ?: child.credentialCiphertextBase64,
-            )
-            acc + (parentId to mergedParent)
-        } else {
-            acc
-        }
+        // Treat the encrypted IV and ciphertext as an inseparable pair.
+        val inherit = (parent.credentialIvBase64 == null || parent.credentialCiphertextBase64 == null) &&
+            child.credentialIvBase64 != null && child.credentialCiphertextBase64 != null
+        acc + (parentId to parent.copy(
+            channelCount = maxOf(parent.channelCount, n),
+            credentialIvBase64 = if (inherit) child.credentialIvBase64 else parent.credentialIvBase64,
+            credentialCiphertextBase64 = if (inherit) child.credentialCiphertextBase64 else parent.credentialCiphertextBase64,
+        ))
     }
     return mapNotNull { stored ->
         when {

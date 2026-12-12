@@ -93,4 +93,26 @@ class CameraStoreMigrationTest {
         val merged = listOf(camera("nvr", channelCount = 8), camera("nvr#ch2")).mergeChannelChildren()
         assertEquals(8, merged[0].channelCount)
     }
+    @Test
+    fun `credentials are inherited without increasing channel count`() {
+        val parent = camera("nvr", channelCount = 8)
+        val child = camera("nvr#ch2", channel = 1).copy(
+            credentialIvBase64 = "child-iv", credentialCiphertextBase64 = "child-ct",
+        )
+        val merged = listOf(parent, child).mergeChannelChildren().single()
+        assertEquals(8, merged.channelCount)
+        assertEquals("child-iv", merged.credentialIvBase64)
+        assertEquals("child-ct", merged.credentialCiphertextBase64)
+    }
+
+    @Test
+    fun `incomplete credential pairs are never mixed`() {
+        val parent = camera("nvr", channelCount = 4).copy(credentialIvBase64 = "old-iv")
+        val child = camera("nvr#ch2", channel = 1).copy(
+            credentialIvBase64 = "new-iv", credentialCiphertextBase64 = "new-ct",
+        )
+        val merged = listOf(parent, child).mergeChannelChildren().single()
+        assertEquals("new-iv", merged.credentialIvBase64)
+        assertEquals("new-ct", merged.credentialCiphertextBase64)
+    }
 }
