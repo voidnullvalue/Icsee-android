@@ -19,10 +19,13 @@ class RecordingExportInstrumentedTest {
 
     @Test fun hevcWithAlawExportsIncrementallyWithoutTerminator() = export("hevc")
 
-    private fun export(codec: String): Unit = runBlocking {
+    @Test fun lateSupportedAudioIsPreserved() = export("h264", lateAudio = true)
+
+    private fun export(codec: String, lateAudio: Boolean = false): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val fixture =
             instrumentation.context.assets.open("synthetic-18s.$codec.xm").use { it.readBytes() }
+        val media = syntheticScenario(fixture, lateAudio = lateAudio)
         val begin = cameraTime("2026-12-01 12:30:00")!!
         val segment =
             RecordingSegment(
@@ -69,8 +72,8 @@ class RecordingExportInstrumentedTest {
                         // must close early after enough actual media arrives.
                         runCatching {
                             var position = 0
-                            while (position < fixture.size) {
-                                val end = minOf(position + 4096, fixture.size)
+                            while (position < media.size) {
+                                val end = minOf(position + 4096, media.size)
                                 client
                                     .getOutputStream()
                                     .write(
@@ -78,7 +81,7 @@ class RecordingExportInstrumentedTest {
                                                 1u,
                                                 1u,
                                                 1426,
-                                                fixture.copyOfRange(position, end),
+                                                media.copyOfRange(position, end),
                                             )
                                             .encode()
                                     )
@@ -111,7 +114,7 @@ class RecordingExportInstrumentedTest {
                         manager.export(segment, begin, begin.plusSeconds(16), output, 1)
                     }
                 assertEquals(CompletionReason.INTERVAL_SATISFIED, result.completion)
-                assertTrue(result.bytesReceived < fixture.size)
+                assertTrue(result.bytesReceived < media.size)
                 assertEquals(begin, result.actualBegin)
                 assertTrue(result.actualEnd >= begin.plusSeconds(16))
                 validateRecordingMp4(output)
@@ -131,12 +134,33 @@ class RecordingExportInstrumentedTest {
                                 if (codec == "h264") "video/avc" else "video/hevc"
                         }
                     )
+                    if (lateAudio) {
+                        val track =
+                            (0 until extractor.trackCount).first {
+                                extractor
+                                    .getTrackFormat(it)
+                                    .getString(android.media.MediaFormat.KEY_MIME) ==
+                                    "audio/mp4a-latm"
+                            }
+                        extractor.selectTrack(track)
+                        assertTrue(
+                            "Late audio must retain its recording-relative offset",
+                            extractor.sampleTime >= 2_500_000,
+                        )
+                    }
                 } finally {
                     extractor.release()
                 }
+                output.copyTo(
+                    java.io.File(
+                        instrumentation.targetContext.filesDir,
+                        "synthetic_${codec}_${if (lateAudio) "late" else "normal"}.mp4",
+                    ),
+                    overwrite = true,
+                )
                 android.util.Log.i(
                     "RecordingSyntheticTest",
-                    "$codec exportMs=${android.os.SystemClock.elapsedRealtime()-started} bytes=${result.bytesReceived} outputBytes=${output.length()}",
+                    "$codec lateAudio=$lateAudio exportMs=${android.os.SystemClock.elapsedRealtime()-started} bytes=${result.bytesReceived} outputBytes=${output.length()}",
                 )
             } finally {
                 output.delete()

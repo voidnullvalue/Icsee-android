@@ -61,10 +61,16 @@ class RecordingPlaybackInstrumentedTest {
         }
     }
 
-    @Test
-    fun firstRenderedFramePrecedesTransferCompletion() = runBlocking {
+    @Test fun firstRenderedFramePrecedesTransferCompletion() = playback()
+
+    @Test fun lateSupportedAudioRemainsPlayable() = playback(lateAudio = true)
+
+    @Test fun gapInsidePhysicalFileBecomesNoFootage() = playback(gap = true)
+
+    private fun playback(lateAudio: Boolean = false, gap: Boolean = false): Unit = runBlocking {
         val fixture =
             instrumentation.context.assets.open("synthetic-18s.h264.xm").use { it.readBytes() }
+        val media = syntheticScenario(fixture, lateAudio = lateAudio, gap = gap)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val reader =
             android.media.ImageReader.newInstance(
@@ -95,9 +101,9 @@ class RecordingPlaybackInstrumentedTest {
                         send(1421, ack)
                         runCatching {
                             var offset = 0
-                            while (offset < fixture.size) {
-                                val end = minOf(offset + 4096, fixture.size)
-                                send(1422, fixture.copyOfRange(offset, end))
+                            while (offset < media.size) {
+                                val end = minOf(offset + 4096, media.size)
+                                send(1422, media.copyOfRange(offset, end))
                                 offset = end
                                 Thread.sleep(1)
                             }
@@ -136,10 +142,22 @@ class RecordingPlaybackInstrumentedTest {
                     }
                 assertEquals(ready.error, PlaybackPhase.Playing, ready.phase)
                 assertNotNull(ready.firstFrameMs)
+                android.util.Log.i(
+                    "RecordingSyntheticTest",
+                    "playback lateAudio=$lateAudio gap=$gap firstFrameMs=${ready.firstFrameMs} bytes=${ready.bytes} allocatorBytes=${ready.allocatorBytes}",
+                )
                 assertTrue(
                     "Playback must not wait for the entire recording",
-                    ready.bytes < fixture.size,
+                    ready.bytes < media.size,
                 )
+                if (gap) {
+                    val missing =
+                        withTimeout(5000) {
+                            controller.state.first { it.phase == PlaybackPhase.NoFootage }
+                        }
+                    assertEquals(begin.plusMinutes(2).plusSeconds(1), missing.nextAvailable)
+                }
+                if (lateAudio) withTimeout(5000) { controller.audio.first { it == "G.711 A-law" } }
             } finally {
                 instrumentation.runOnMainSync {
                     controller.stop()

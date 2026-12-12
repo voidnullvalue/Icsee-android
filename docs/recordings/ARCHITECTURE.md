@@ -48,7 +48,9 @@ An unfinished MP4 is never passed to a player.
 Network payloads on playback sockets are capped at 256 KiB; transport and bridge
 queues each hold two frames/chunks. XM units are capped at 2 MiB, with bounded
 fragment carry. Media3 targets 12 MiB and at most 2.5 s buffered media. The export
-muxer caps startup samples at 8 MiB and drains AAC continuously. These are code
+muxer writes video and AAC to independent temporary tracks, then interleaves them
+with a 2 MiB sample buffer. This supports late audio without buffering a whole
+track and preserves its original recording-relative offset. These are code
 budgets, not measured whole-process/decoder memory figures. Large malformed units
 fail visibly. A responsive first rendered frame is required within 10 s; command
 and data deadlines default to 5 s and 8 s, cleanup courtesy to 300 ms. Socket close
@@ -58,6 +60,8 @@ Pause closes the media operation and retains the logical position; resume starts
 at that position. Native pause/locate/speed parameter semantics are not assumed.
 Speed is local Media3 forward playback; no native reverse playback is advertised.
 Adjacent segments transition only when their boundaries touch. Gaps remain gaps.
+A forward device-time discontinuity within a physical file ends the buffered
+period and exposes NoFootage with a jump to the next actual timestamp.
 Interactive playback and exports do not run competing claims in this UI: export
 pauses playback; seeking cancels the current export. No remote thumbnails are
 prefetched, so thumbnail work cannot steal media or delay the catalog/player.
@@ -71,10 +75,11 @@ prefetched, so thumbnail work cannot steal media or delay the catalog/player.
   A verified wrapper/timestamp layout is required; no fabricated exact position.
 - No verified event interval index has been found. Filters/events are exposed only
   when confirmed metadata exists; the current catalog provides availability only.
-- Audio must appear during the first second of decodable video for Media3/MP4
-  track discovery. Later/unsupported audio is explicitly reported as video-only.
-  AAC processing failures currently fail the export rather than publish an
-  unvalidated partial audio track. They are not silently accepted.
+- Playback reserves a PCM track and inserts bounded silence only where source
+  audio is absent; supported G.711 can begin later. Exports discover AAC at any
+  time using an independent track and preserve the offset during final merging.
+  Audio encoding/finalization failures retain validated video with an explicit
+  video-only degradation. Unsupported source formats are disclosed.
 - Native ByTime, Locate, Pause/resume and Fast/Slow parameter semantics remain
   unverified. ByName + StartTime is used with an explicit channel and file identity.
 - Codec changes within an export require separate intervals. Export across gaps

@@ -92,16 +92,18 @@ internal class XmRecordingExtractor(
     private val end: java.time.LocalDateTime,
     private val onPosition: (MediaPosition) -> Unit,
     private val onAudio: (String) -> Unit,
+    private val onGap: (java.time.LocalDateTime) -> Unit,
 ) : Extractor {
     private lateinit var output: ExtractorOutput
     private lateinit var video: TrackOutput
-    private var audio: TrackOutput? = null
+    private lateinit var audio: TrackOutput
     private val assembler = RecordingVideoAssembler()
     private val mapper = RecordingTimeMapper(requested)
     private var first: MediaPosition? = null
     private var last: MediaPosition? = null
-    private var audioPts = 0L
     private var audioSamples = 0L
+    private var lastVideoEndUs = 0L
+    private var audioSeen = false
     private var tracksEnded = false
     private var videoReady = false
     private var intervalEnded = false
@@ -113,20 +115,36 @@ internal class XmRecordingExtractor(
     override fun init(output: ExtractorOutput) {
         this.output = output
         video = output.track(0, C.TRACK_TYPE_VIDEO)
+        // PCM topology is fixed. Missing source audio becomes bounded silence;
+        // supported audio can begin at any point without adding a late track.
+        audio = output.track(1, C.TRACK_TYPE_AUDIO)
+        audio.format(
+            Format.Builder()
+                .setSampleMimeType(MimeTypes.AUDIO_RAW)
+                .setPcmEncoding(C.ENCODING_PCM_16BIT)
+                .setSampleRate(8000)
+                .setChannelCount(1)
+                .build()
+        )
         output.seekMap(SeekMap.Unseekable(C.TIME_UNSET))
     }
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
-        if (intervalEnded) return Extractor.RESULT_END_OF_INPUT
+        if (intervalEnded) return finishTracks()
         val count = input.read(chunk, 0, chunk.size)
         if (count == C.RESULT_END_OF_INPUT) {
             demuxer.finish()
-            check(videoReady) { "No decodable keyframe or codec parameter sets in recording" }
-            endTracks()
-            return Extractor.RESULT_END_OF_INPUT
+            return finishTracks()
         }
         demuxer.feed(chunk.copyOf(count))
         return Extractor.RESULT_CONTINUE
+    }
+
+    private fun finishTracks(): Int {
+        check(videoReady) { "No decodable keyframe or codec parameter sets in recording" }
+        silenceUntil(lastVideoEndUs)
+        endTracks()
+        return Extractor.RESULT_END_OF_INPUT
     }
 
     private fun endTracks() {
@@ -136,14 +154,42 @@ internal class XmRecordingExtractor(
         }
     }
 
+    private fun pcm(bytes: ByteArray) {
+        audio.sampleData(ParsableByteArray(bytes), bytes.size)
+        audio.sampleMetadata(audioSamples * 125, C.BUFFER_FLAG_KEY_FRAME, bytes.size, 0, null)
+        audioSamples += bytes.size / 2
+    }
+
+    private fun silenceUntil(timeUs: Long) {
+        var missing = timeUs / 125 - audioSamples
+        require(missing <= 16000) { "Audio/video discontinuity exceeds synchronization budget" }
+        while (missing > 0) {
+            val samples = minOf(missing, 320).toInt()
+            pcm(ByteArray(samples * 2))
+            missing -= samples
+        }
+    }
+
     private fun unit(unit: XmMediaUnit) {
         if (intervalEnded) return
         when (unit) {
             is XmMediaUnit.Video -> {
                 val position = mapper.video(unit)
-                if (position.time < requested.minusSeconds(10))
-                    error("Camera ignored StartTime; efficient seeking is unavailable")
+                require(position.time >= requested.minusSeconds(10)) {
+                    "Camera ignored StartTime; efficient seeking unavailable"
+                }
                 if (position.time >= end) {
+                    intervalEnded = true
+                    return
+                }
+                val previous = last
+                if (
+                    previous != null &&
+                        Duration.between(previous.time, position.time).toMillis() > 2000
+                ) {
+                    // Finish already buffered footage, then expose the missing span.
+                    // Never hold a frozen picture for the camera's wall-clock gap.
+                    onGap(position.time)
                     intervalEnded = true
                     return
                 }
@@ -171,6 +217,7 @@ internal class XmRecordingExtractor(
                     )
                     videoReady = true
                 }
+                silenceUntil(relative)
                 video.sampleData(ParsableByteArray(sample.bytes), sample.bytes.size)
                 video.sampleMetadata(
                     relative,
@@ -179,55 +226,25 @@ internal class XmRecordingExtractor(
                     0,
                     null,
                 )
+                lastVideoEndUs = relative + 1_000_000L / unit.fps
                 onPosition(position.copy(presentationUs = relative))
-                // Allow initial interleaved audio discovery before freezing tracks.
-                if (audio != null || relative >= 1_000_000) endTracks()
+                if (!audioSeen && relative >= 1_000_000)
+                    onAudio("No supported source audio detected")
+                endTracks()
             }
             is XmMediaUnit.Alaw -> {
                 if (!videoReady) return
-                if (audio == null && !tracksEnded) {
-                    audio =
-                        output.track(1, C.TRACK_TYPE_AUDIO).also {
-                            it.format(
-                                Format.Builder()
-                                    .setSampleMimeType(MimeTypes.AUDIO_RAW)
-                                    .setPcmEncoding(C.ENCODING_PCM_16BIT)
-                                    .setSampleRate(8000)
-                                    .setChannelCount(1)
-                                    .build()
-                            )
-                        }
-                    onAudio("G.711 A-law")
-                }
-                val track =
-                    audio
-                        ?: run {
-                            onAudio("Video only: audio began after track discovery")
-                            return
-                        }
-                val videoPts = last?.presentationUs ?: 0L
-                if (kotlin.math.abs(audioPts + audioSamples * 125 - videoPts) > 500_000) {
-                    audioPts = videoPts
-                    audioSamples = 0
-                }
+                audioSeen = true
+                onAudio("G.711 A-law")
                 val decoded = GAlaw.decodeBuffer(unit.bytes)
-                val pcm = ByteArray(decoded.size * 2)
-                decoded.forEachIndexed { i, s ->
-                    pcm[i * 2] = s.toByte()
-                    pcm[i * 2 + 1] = (s.toInt() shr 8).toByte()
+                val bytes = ByteArray(decoded.size * 2)
+                decoded.forEachIndexed { i, sample ->
+                    bytes[i * 2] = sample.toByte()
+                    bytes[i * 2 + 1] = (sample.toInt() shr 8).toByte()
                 }
-                track.sampleData(ParsableByteArray(pcm), pcm.size)
-                track.sampleMetadata(
-                    audioPts + audioSamples * 125,
-                    C.BUFFER_FLAG_KEY_FRAME,
-                    pcm.size,
-                    0,
-                    null,
-                )
-                audioSamples += decoded.size
-                endTracks()
+                pcm(bytes)
             }
-            XmMediaUnit.UnsupportedAudio -> onAudio("Video only: unsupported audio format")
+            XmMediaUnit.UnsupportedAudio -> onAudio("Video only: unsupported source audio")
         }
     }
 
@@ -245,6 +262,7 @@ internal fun recordingMediaSource(
     onBytes: (Long) -> Unit,
     onPosition: (MediaPosition) -> Unit,
     onAudio: (String) -> Unit,
+    onGap: (java.time.LocalDateTime) -> Unit = {},
 ): ProgressiveMediaSource =
     ProgressiveMediaSource.Factory(
             DataSource.Factory { RecordingDataSource(scope, session, onBytes) },
@@ -255,6 +273,7 @@ internal fun recordingMediaSource(
                         session.context.end,
                         onPosition,
                         onAudio,
+                        onGap,
                     )
                 )
             },

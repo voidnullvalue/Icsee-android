@@ -9,7 +9,7 @@
 | Explicit native Ret 102/103/605/607 | Rejection response on operation socket | Cache download preference by camera + firmware | No repeated native probe in ordinary use; local app data reset clears preference |
 | Native acknowledged but no rendered video | Startup watchdog | Actionable error | User can explicitly try compatibility playback; no automatic reconnect/login loop |
 | StartTime ignored or no useful timed framing | Timestamp/layout validation fails | Stop visibly | No automatic complete-file retrieval; efficient seek/export cannot be claimed |
-| Unsupported audio or audio after discovery | Explicit pipeline indication | Video remains available where validated | Late audio not added to a finalized track list; encoder failure fails export |
+| Unsupported audio or encoding failure | Explicit pipeline indication | Validated video remains available with degradation | Supported late G.711 uses fixed PCM playback and independent AAC export tracks |
 
 Native Start/Stop, playback media 1422, EOF 1423, Claim 1424/1425 and download
 media 1426 are documented in OpenIPC/python-dvr's bundled interface protocol.

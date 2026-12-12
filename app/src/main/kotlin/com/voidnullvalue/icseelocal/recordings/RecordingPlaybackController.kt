@@ -134,6 +134,7 @@ class RecordingPlaybackController(
                 val receivedPictures = java.util.concurrent.atomic.AtomicLong()
                 val firstPosition = java.util.concurrent.atomic.AtomicReference<MediaPosition?>()
                 val latestPosition = java.util.concurrent.atomic.AtomicReference<MediaPosition?>()
+                val gapTarget = java.util.concurrent.atomic.AtomicReference<LocalDateTime?>()
                 val audioLabel = java.util.concurrent.atomic.AtomicReference("Audio: detecting")
                 val allocator =
                     androidx.media3.exoplayer.upstream.DefaultAllocator(
@@ -179,6 +180,11 @@ class RecordingPlaybackController(
                                     _state.value =
                                         _state.value.copy(phase = PlaybackPhase.Buffering)
                                 Player.STATE_ENDED -> {
+                                    val gap = gapTarget.get()
+                                    if (gap != null) {
+                                        _state.value = _state.value.copy(phase = PlaybackPhase.NoFootage, nextAvailable = gap, error = "No footage until ${gap.wireTime()}")
+                                        return
+                                    }
                                     val next = timeline.next(segment.identity.end.minusNanos(1))
                                     // Continue only genuinely adjacent footage; gaps remain
                                     // visible.
@@ -235,6 +241,7 @@ class RecordingPlaybackController(
                         receivedPictures.incrementAndGet()
                     },
                     onAudio = audioLabel::set,
+                    onGap = gapTarget::set,
                 )
                 engine.setMediaSource(source)
                 engine.prepare()
@@ -329,7 +336,9 @@ class RecordingPlaybackController(
     }
 
     fun nextFootage() {
-        selected?.let { t -> timeline.next(t)?.let { seek(it.identity.begin, false) } }
+        val gap = _state.value.nextAvailable
+        if (gap != null) { seek(gap, false); return }
+        selected?.let { time -> timeline.next(time)?.let { seek(it.identity.begin, false) } }
     }
 
     fun jump(seconds: Long) {

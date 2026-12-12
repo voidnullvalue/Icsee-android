@@ -7,6 +7,12 @@ import org.junit.Test
 
 class RecordingCoreTest {
     @Test
+    fun documentedMidnightEndIsNormalizedWithoutTimezoneConversion() {
+        assertEquals(cameraTime("2026-12-02 00:00:00"), cameraTime("2026-12-01 24:00:00"))
+        assertNull(cameraTime("2026-12-01 24:01:00"))
+    }
+
+    @Test
     fun lengthsAreCheckedAndUnknownIsDistinctFromEmpty() {
         assertEquals(0x3FBCcL * 1024, recordingBytes("0x0003FBCC"))
         assertEquals(1024L * 12, recordingBytes("12"))

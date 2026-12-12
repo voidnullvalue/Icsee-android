@@ -16,8 +16,8 @@ was contacted. Any firmware-dependent claim remains provisional.
 | Bounded exports enforce boundaries | Anchored cadence/coverage stops transfer; keyframe deviation disclosed | Clock quantization/cadence must be validated on hardware |
 | Missing terminators safe | Coverage can succeed; stalls/budgets cannot establish success | Whole-file media end still needs validated coverage/EOS |
 | Lazy discovery | Selected date, both catalog labels, partial results, bounded LRU | Equal-timestamp saturation cannot be solved without a secondary device cursor; remains explicitly partial |
-| Bounded memory | 2 MiB media units, bounded queues, 12 MiB Media3 target, 8 MiB mux startup | Whole-process/decoder memory unmeasured |
-| Long supported audio retained | Incremental G.711 playback and AAC export, no duration/size drop rule | Audio after first-second discovery is disclosed as video-only; AAC failures fail export rather than degrade automatically |
+| Bounded memory | 2 MiB media units, bounded queues, 12 MiB Media3 target, 2 MiB interleave samples, 8 MiB metadata LRU | Whole-process/decoder memory unmeasured |
+| Long supported audio retained | Incremental G.711 playback and AAC export, no duration/size drop rule | Late G.711 is supported; AAC failures retain video with explicit degradation |
 | Channel isolation | Strong identity, channel selection, owned operation socket, legacy ambiguity retained | Physical NVR switching pending |
 | No indefinite black/loading state | First-frame and command/data deadlines, visible errors/retry | Device-specific decoder failure paths pending |
 | Saved media preserved | Existing Saved library/player retained, atomic publication | Physical/external-player regression pending |
@@ -65,7 +65,7 @@ indexing remains unavailable; filename boundaries are not fabricated.
 cover critical missing-terminator/ignored-EndTime behavior. Hardware performance
 remains provisional.
 14–15: Incremental audio/muxing and validated separate segment outputs implemented;
-late audio and audio-failure degradation remain the functional limitations above.
+late audio is preserved and audio-failure degradation is explicit.
 16–18: Channel cache identities and conservative index matching, explicit playback
 states/deadlines/retry implemented. Remote thumbnails are disabled rather than
 allowed to compete with playback; no automatic full-file fallback is offered.

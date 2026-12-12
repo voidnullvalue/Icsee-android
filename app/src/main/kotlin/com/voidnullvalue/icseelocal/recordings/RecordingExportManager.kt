@@ -90,7 +90,8 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
             val assembler = RecordingVideoAssembler()
             val mapper = RecordingTimeMapper(start)
             val coverage = RecordingCoverage(begin, end)
-            val muxer = IncrementalRecordingMuxer(file)
+            val exportContext = currentCoroutineContext()
+            val muxer = IncrementalRecordingMuxer(file) { exportContext.ensureActive() }
             var bytes = 0L
             var lastPosition: MediaPosition? = null
             var audioEnd: LocalDateTime? = null
@@ -185,30 +186,30 @@ class RecordingExportManager(private val connection: suspend () -> RecordingConn
         }
 }
 
-/** At most 8 MiB of startup samples; thereafter writes each video/AAC sample immediately. */
-private class IncrementalRecordingMuxer(private val file: File) {
+/**
+ * Each track is written immediately; a bounded final interleave supports audio starting at any
+ * time.
+ */
+private class IncrementalRecordingMuxer(
+    private val file: File,
+    private val checkActive: () -> Unit,
+) {
     private val muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     private var videoTrack = -1
-    private var audioTrack = -1
-    private var started = false
     private var released = false
     private var videoConfiguration: RecordingVideoSample? = null
     private var encoder: IncrementalAacEncoder? = null
-    private var audioDecision = false
-
-    private data class Sample(
-        val audio: Boolean,
-        val data: ByteArray,
-        val pts: Long,
-        val flags: Int,
-    )
-
-    private val pending = mutableListOf<Sample>()
-    private var pendingBytes = 0L
+    private var audioFile: File? = null
+    private var audioMuxer: MediaMuxer? = null
+    private var audioTrack = -1
+    private var audioSamples = 0
+    private var audioOriginUs: Long? = null
+    private var audioFailed = false
     private var frames = 0
     var audioDescription = "No supported audio detected"
 
     fun video(sample: RecordingVideoSample, pts: Long) {
+        checkActive()
         if (videoTrack < 0) {
             val format =
                 MediaFormat.createVideoFormat(sample.codec.mime, sample.width, sample.height)
@@ -218,10 +219,11 @@ private class IncrementalRecordingMuxer(private val file: File) {
                     ByteBuffer.wrap(sample.configuration.fold(ByteArray(0)) { a, b -> a + b }),
                 )
             else
-                sample.configuration.forEachIndexed { i, bytes ->
-                    format.setByteBuffer("csd-$i", ByteBuffer.wrap(bytes))
+                sample.configuration.forEachIndexed { index, bytes ->
+                    format.setByteBuffer("csd-$index", ByteBuffer.wrap(bytes))
                 }
             videoTrack = muxer.addTrack(format)
+            muxer.start()
             videoConfiguration = sample
         } else if (sample.configurationChanged) {
             val old = videoConfiguration!!
@@ -237,82 +239,205 @@ private class IncrementalRecordingMuxer(private val file: File) {
                 "Codec configuration changed; export separate recording intervals"
             }
         }
-        frames++
-        write(
-            Sample(
-                false,
-                sample.bytes,
-                pts,
-                if (sample.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
-            )
-        )
-        if (!audioDecision && pts >= 1_000_000 && encoder == null) {
-            audioDecision = true
-            maybeStart()
-        }
-    }
-
-    fun audio(alaw: ByteArray, videoPts: Long) {
-        if (audioDecision && encoder == null) {
-            audioDescription = "Video only: audio began after track discovery"
-            return
-        }
-        if (encoder == null) {
-            audioDescription = "G.711 A-law → AAC"
-            encoder =
-                IncrementalAacEncoder(
-                    onFormat = { fmt ->
-                        audioTrack = muxer.addTrack(fmt)
-                        audioDecision = true
-                        maybeStart()
-                    },
-                    onSample = { data, pts, flags -> write(Sample(true, data, pts, flags)) },
-                )
-        }
-        encoder!!.feed(alaw, videoPts)
-    }
-
-    private fun maybeStart() {
-        if (started || videoTrack < 0 || !audioDecision) return
-        muxer.start()
-        started = true
-        pending.forEach(::writeNow)
-        pending.clear()
-        pendingBytes = 0
-    }
-
-    private fun write(sample: Sample) {
-        if (started) writeNow(sample)
-        else {
-            pendingBytes += sample.data.size
-            require(pendingBytes <= 8 * 1024 * 1024) { "Muxer startup buffer exhausted" }
-            pending += sample
-        }
-    }
-
-    private fun writeNow(sample: Sample) {
-        val track = if (sample.audio) audioTrack else videoTrack
-        require(track >= 0)
         val info =
-            MediaCodec.BufferInfo().apply { set(0, sample.data.size, sample.pts, sample.flags) }
-        muxer.writeSampleData(track, ByteBuffer.wrap(sample.data), info)
+            MediaCodec.BufferInfo().apply {
+                set(
+                    0,
+                    sample.bytes.size,
+                    pts,
+                    if (sample.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
+                )
+            }
+        muxer.writeSampleData(videoTrack, ByteBuffer.wrap(sample.bytes), info)
+        frames++
+    }
+
+    fun audio(alaw: ByteArray, positionUs: Long) {
+        if (audioFailed) return
+        try {
+            if (encoder == null) {
+                audioDescription = "G.711 A-law → AAC"
+                encoder =
+                    IncrementalAacEncoder(
+                        onFormat = { format ->
+                            check(audioMuxer == null) { "AAC format changed" }
+                            val temporary =
+                                File.createTempFile("recording_audio_", ".m4a", file.parentFile)
+                            audioFile = temporary
+                            val writer =
+                                MediaMuxer(
+                                    temporary.absolutePath,
+                                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+                                )
+                            audioMuxer = writer
+                            audioTrack = writer.addTrack(format)
+                            writer.start()
+                        },
+                        onSample = { data, pts, flags ->
+                            checkActive()
+                            require(pts >= 0) { "Invalid AAC timestamp" }
+                            if (audioOriginUs == null) audioOriginUs = pts
+                            val info =
+                                MediaCodec.BufferInfo().apply { set(0, data.size, pts, flags) }
+                            checkNotNull(audioMuxer)
+                                .writeSampleData(audioTrack, ByteBuffer.wrap(data), info)
+                            audioSamples++
+                        },
+                    )
+            }
+            encoder!!.feed(alaw, positionUs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failAudio()
+        }
+    }
+
+    private fun failAudio() {
+        audioFailed = true
+        encoder?.release()
+        encoder = null
+        audioDescription = "Video only: audio encoding failed; video preserved"
     }
 
     fun finish() {
-        encoder?.finish()
-        audioDecision = true
-        maybeStart()
-        check(started && frames >= 2) { "Export has no meaningful playable video" }
+        checkActive()
+        check(videoTrack >= 0 && frames >= 2) { "Export has no meaningful playable video" }
         muxer.stop()
         muxer.release()
         released = true
-        encoder?.release()
+        try {
+            encoder?.finish()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failAudio()
+        } finally {
+            encoder?.release()
+            encoder = null
+        }
+        val writer = audioMuxer
+        audioMuxer = null
+        if (writer != null) {
+            try {
+                writer.stop()
+            } catch (_: Exception) {
+                audioFailed = true
+                audioDescription = "Video only: audio finalization failed; video preserved"
+            } finally {
+                runCatching { writer.release() }
+            }
+        }
+        val source = audioFile
+        if (!audioFailed && source != null && audioSamples >= 2) {
+            try {
+                interleaveTracks(file, source, audioOriginUs ?: 0L, checkActive)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                audioDescription = "Video only: audio merge failed; video preserved"
+            }
+        } else if (source != null && !audioFailed)
+            audioDescription = "Video only: insufficient valid audio samples"
+        source?.delete()
+        audioFile = null
     }
 
     fun abort() {
         encoder?.release()
+        encoder = null
+        runCatching { audioMuxer?.release() }
+        audioMuxer = null
+        audioFile?.delete()
+        audioFile = null
         if (!released) runCatching { muxer.release() }
         released = true
+    }
+}
+
+/** Merge exactly one validated video source and one AAC source; track indices are never assumed. */
+private fun interleaveTracks(
+    videoFile: File,
+    audioFile: File,
+    audioOriginUs: Long,
+    checkActive: () -> Unit,
+) {
+    require(
+        videoFile.parentFile!!.usableSpace >
+            videoFile.length() + audioFile.length() + 8 * 1024 * 1024
+    ) {
+        "Insufficient storage to combine audio"
+    }
+    val output = File.createTempFile("recording_interleave_", ".mp4", videoFile.parentFile)
+    val video = MediaExtractor()
+    val audio = MediaExtractor()
+    var writer: MediaMuxer? = null
+    try {
+        video.setDataSource(videoFile.absolutePath)
+        audio.setDataSource(audioFile.absolutePath)
+        fun select(extractor: MediaExtractor, mime: String): MediaFormat {
+            val indices =
+                (0 until extractor.trackCount).filter {
+                    extractor
+                        .getTrackFormat(it)
+                        .getString(MediaFormat.KEY_MIME)
+                        .orEmpty()
+                        .startsWith(mime)
+                }
+            require(indices.size == 1) { "Unexpected export track layout" }
+            val index = indices.single()
+            extractor.selectTrack(index)
+            return extractor.getTrackFormat(index)
+        }
+        val videoFormat = select(video, "video/")
+        val audioFormat = select(audio, "audio/")
+        require(audioFormat.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_AAC)
+        val mux = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        writer = mux
+        val videoTrack = mux.addTrack(videoFormat)
+        val audioTrack = mux.addTrack(audioFormat)
+        mux.start()
+        // A single-track intermediate may normalize its origin. Preserve the
+        // original recording-relative start for late audio, without guessing.
+        val audioShift = audioOriginUs - audio.sampleTime
+        val sample = ByteBuffer.allocate(XmMediaDemuxer.MAX_UNIT_BYTES)
+        val info = MediaCodec.BufferInfo()
+        while (video.sampleTrackIndex >= 0 || audio.sampleTrackIndex >= 0) {
+            checkActive()
+            val useAudio =
+                audio.sampleTrackIndex >= 0 &&
+                    (video.sampleTrackIndex < 0 ||
+                        audio.sampleTime + audioShift <= video.sampleTime)
+            val input = if (useAudio) audio else video
+            sample.clear()
+            val size = input.readSampleData(sample, 0)
+            require(size in 1..XmMediaDemuxer.MAX_UNIT_BYTES) {
+                "Invalid export sample during audio merge"
+            }
+            val time = input.sampleTime + if (useAudio) audioShift else 0L
+            require(time >= 0)
+            info.set(
+                0,
+                size,
+                time,
+                if (input.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                else 0,
+            )
+            mux.writeSampleData(if (useAudio) audioTrack else videoTrack, sample, info)
+            input.advance()
+        }
+        mux.stop()
+        mux.release()
+        writer = null
+        validateRecordingMp4(output)
+        checkActive()
+        check(output.renameTo(videoFile)) { "Could not atomically finalize audio/video export" }
+    } finally {
+        video.release()
+        audio.release()
+        runCatching { writer?.release() }
+        output.delete()
     }
 }
 

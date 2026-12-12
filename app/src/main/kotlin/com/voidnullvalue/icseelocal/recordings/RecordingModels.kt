@@ -10,8 +10,12 @@ val CAMERA_TIME: DateTimeFormatter =
         .withResolverStyle(java.time.format.ResolverStyle.STRICT)
 
 fun cameraTime(value: String): LocalDateTime? = runCatching {
-    LocalDateTime.parse(value, CAMERA_TIME)
-}.getOrNull()
+    // The bundled configuration spec permits an exclusive end written as 24:00:00.
+    if (value.length == 19 && value.endsWith(" 24:00:00")) {
+        java.time.LocalDate.parse(value.take(10)).plusDays(1).atStartOfDay()
+    } else LocalDateTime.parse(value, CAMERA_TIME)
+}
+    .getOrNull()
 
 fun LocalDateTime.wireTime(): String = format(CAMERA_TIME)
 
@@ -164,4 +168,5 @@ data class RecordingPlaybackState(
     val decoderErrors: Long = 0,
     val reconnectCount: Long = 0,
     val completion: CompletionReason? = null,
+    val nextAvailable: LocalDateTime? = null,
 )

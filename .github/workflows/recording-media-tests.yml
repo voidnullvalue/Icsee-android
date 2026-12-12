@@ -34,6 +34,18 @@ jobs:
           exit 1
       - name: Verify generated AVC and HEVC exports with audio
         run: ./gradlew connectedDebugAndroidTest --max-workers=2
+      - name: Decode generated MP4s with desktop media tools
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          mkdir -p app/build/synthetic-exports
+          for clip in synthetic_h264_normal.mp4 synthetic_h264_late.mp4 synthetic_hevc_normal.mp4; do
+            adb exec-out run-as com.voidnullvalue.icseelocal cat "files/$clip" > "app/build/synthetic-exports/$clip"
+            ffprobe -v error -show_streams -show_format "app/build/synthetic-exports/$clip" > "app/build/synthetic-exports/$clip.ffprobe.txt"
+            ffmpeg -v error -i "app/build/synthetic-exports/$clip" -f null -
+          done
       - name: Save media test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -42,4 +54,5 @@ jobs:
           path: |
             app/build/reports/androidTests/
             app/build/outputs/androidTest-results/
+            app/build/synthetic-exports/
           if-no-files-found: warn
