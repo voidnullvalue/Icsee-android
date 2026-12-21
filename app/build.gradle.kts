@@ -15,7 +15,23 @@ fun liveTestValue(key: String, envKey: String): String {
     return System.getenv(envKey) ?: liveTestProps.getProperty(key) ?: ""
 }
 
+val releaseKeystorePath = System.getenv("RELEASE_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+
 android {
+    signingConfigs {
+        if (!releaseKeystorePath.isNullOrBlank()) {
+            require(!releaseKeystorePassword.isNullOrBlank()) { "Missing RELEASE_KEYSTORE_PASSWORD" }
+            create("ciRelease") {
+                storeFile = file(releaseKeystorePath)
+                storeType = "PKCS12"
+                storePassword = releaseKeystorePassword
+                keyAlias = "release"
+                keyPassword = releaseKeystorePassword
+            }
+        }
+    }
+
     namespace = "com.voidnullvalue.icseelocal"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
@@ -47,10 +63,8 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Sign the release build with the standard debug key so the produced
-            // app-release.apk is directly installable (sideload). Swap this for a
-            // real keystore/signingConfig when publishing through a store.
-            signingConfig = signingConfigs.getByName("debug")
+            // Keep local sideload builds working; CI requires the persistent key.
+            signingConfig = signingConfigs.findByName("ciRelease") ?: signingConfigs.getByName("debug")
         }
         debug {
             isMinifyEnabled = false
