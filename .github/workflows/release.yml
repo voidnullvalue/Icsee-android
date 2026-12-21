@@ -132,7 +132,7 @@ jobs:
         env:
           RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/android-release.p12
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
-        run: ./gradlew assembleRelease -x test
+        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease -x test
 
       - name: Verify release APK signing certificate
         env:
