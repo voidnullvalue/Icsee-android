@@ -17,13 +17,28 @@ jobs:
   build:
     # Commits made by this workflow use GITHUB_TOKEN and normally do not
     # retrigger workflows, but keep an explicit guard to prevent release loops.
-    if: github.actor != 'github-actions[bot]'
+    if: github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Restore persistent release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+          EXPECTED_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" || -z "$RELEASE_KEYSTORE_PASSWORD" || ! "$EXPECTED_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "::error::Configure ANDROID_SIGNING_KEYSTORE, ANDROID_SIGNING_PASSWORD and ANDROID_SIGNING_CERT_SHA256 before publishing."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.p12"
 
       - name: Determine and bump release version
         id: release
@@ -114,7 +129,24 @@ jobs:
         run: ./gradlew testDebugUnitTest
 
       - name: Build release APK
-        run: ./gradlew assembleRelease -x test
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/android-release.p12
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease -x test
+
+      - name: Verify release APK signing certificate
+        env:
+          EXPECTED_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk)"
+          actual="$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          if [[ -z "$actual" || "${actual,,}" != "${EXPECTED_SHA256,,}" ]]; then
+            echo "::error::Release APK signing certificate does not match the pinned fingerprint."
+            exit 1
+          fi
+          echo "Verified release signing certificate SHA-256: $actual"
 
       - name: Name the artifact
         run: cp app/build/outputs/apk/release/app-release.apk "${{ steps.release.outputs.apk }}"
@@ -147,8 +179,7 @@ jobs:
             fi
 
             printf '%s\n' \
-              'Signed with the standard Android debug key so it is sideload-installable;' \
-              'swap in a real keystore/signing config to publish through a store.' \
+              'Signed with the persistent project release key for in-place updates.' \
               '' \
               '<sub>♪ ..._that'"'"'s the melody to funkytown_ ♪</sub>'
           } > release-notes.md
@@ -159,3 +190,7 @@ jobs:
             --title "${{ steps.release.outputs.tag }}" \
             --notes-file release-notes.md \
             --generate-notes
+
+      - name: Remove release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android-release.p12"
