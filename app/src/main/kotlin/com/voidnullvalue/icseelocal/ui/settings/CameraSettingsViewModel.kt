@@ -34,6 +34,7 @@ data class CameraSettingsUiState(
     // NEW-camera only: how many channels to expand this host into (multi-
     // channel NVR/PVR registrators). Editing an existing entry ignores it.
     val channelCount: String = "1",
+    val channelNames: List<String>? = null,
     val detecting: Boolean = false,
     val detectResult: String? = null,
     val streamType: StreamType = StreamType.MAIN,
@@ -86,6 +87,7 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                 dvripPort = found.dvripPort.toString(),
                 channel = found.channel.toString(),
                 channelCount = found.channelCount.toString(),
+                channelNames = found.channelNames,
                 streamType = found.streamType,
                 rtspFallbackEnabled = found.rtspFallbackEnabled,
                 rtspPort = found.rtspPort.toString(),
@@ -184,7 +186,7 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                         .distinct()
                     val client = DvrIpClient(s.host, s.dvripPort.toIntOrNull() ?: 34567)
                     candidates.firstNotNullOfOrNull { (username, password) ->
-                        client.queryChannelCount(username, password)
+                        client.queryChannelCatalog(username, password)
                     } ?: throw Exception(
                         "Could not determine the channel count (logins tried: " +
                             candidates.joinToString(", ") { it.first } +
@@ -192,11 +194,13 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                     )
                 }
             }
-            result.onSuccess { count ->
+            result.onSuccess { catalog ->
                 _state.value = _state.value.copy(
                     detecting = false,
-                    channelCount = count.toString(),
-                    detectResult = "✓ Device reported $count channel(s)",
+                    channelCount = catalog.count.toString(),
+                    channelNames = catalog.names,
+                    detectResult = "✓ Device reported ${catalog.count} channel(s)" +
+                        (if (catalog.names != null) " with names" else ""),
                 )
             }.onFailure { e ->
                 _state.value = _state.value.copy(
@@ -230,6 +234,7 @@ class CameraSettingsViewModel(application: Application) : AndroidViewModel(appli
                         dvripPort = s.dvripPort.toIntOrNull() ?: 34567,
                         channel = s.channel.toIntOrNull() ?: 0,
                         channelCount = s.channelCount.toIntOrNull()?.coerceIn(1, MAX_CHANNEL_COUNT) ?: 1,
+                        channelNames = s.channelNames,
                         streamType = s.streamType,
                         rtspFallbackEnabled = s.rtspFallbackEnabled,
                         rtspPort = s.rtspPort.toIntOrNull() ?: 554,

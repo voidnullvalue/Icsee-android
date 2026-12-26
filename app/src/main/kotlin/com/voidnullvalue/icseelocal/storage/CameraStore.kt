@@ -27,6 +27,8 @@ internal data class StoredCamera(
     val channel: Int,
     // kotlinx default keeps pre-channelCount JSON lists decodable.
     val channelCount: Int = 1,
+    // kotlinx default keeps pre-channelNames JSON lists decodable.
+    val channelNames: List<String>? = null,
     val streamType: String,
     val rtspFallbackEnabled: Boolean,
     val rtspPort: Int,
@@ -44,6 +46,9 @@ internal data class StoredCamera(
     fun toDescriptor() = CameraDescriptor(
         id = id, displayName = displayName, host = host, dvripPort = dvripPort, channel = channel,
         channelCount = channelCount,
+        // Stored names may predate a manual channelCount reduction -- trim to
+        // the resolved count so name indices never exceed the pager range.
+        channelNames = channelNames?.takeIf { it.size >= channelCount }?.take(channelCount),
         streamType = StreamType.valueOf(streamType), rtspFallbackEnabled = rtspFallbackEnabled, rtspPort = rtspPort,
         mac = mac, serialNumber = serialNumber, pid = pid, firmwareVersion = firmwareVersion,
         httpPort = httpPort, sslPort = sslPort, udpPort = udpPort,
@@ -55,7 +60,7 @@ internal data class StoredCredentials(val username: String, val password: String
 
 private fun CameraDescriptor.toStored(ivBase64: String?, ciphertextBase64: String?) = StoredCamera(
     id = id, displayName = displayName, host = host, dvripPort = dvripPort, channel = channel,
-    channelCount = channelCount,
+    channelCount = channelCount, channelNames = channelNames,
     streamType = streamType.name, rtspFallbackEnabled = rtspFallbackEnabled, rtspPort = rtspPort,
     mac = mac, serialNumber = serialNumber, pid = pid, firmwareVersion = firmwareVersion,
     httpPort = httpPort, sslPort = sslPort, udpPort = udpPort,

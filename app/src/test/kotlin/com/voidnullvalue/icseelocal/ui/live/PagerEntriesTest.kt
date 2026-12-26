@@ -56,4 +56,38 @@ class PagerEntriesTest {
     fun `oversized stored channel count is bounded`() {
         assertEquals(64, buildPagerEntries(listOf(camera("bad", channelCount = Int.MAX_VALUE))).size)
     }
+
+    @Test
+    fun `device channel names replace the synthetic CHn labels`() {
+        val nvr = camera("nvr", channelCount = 3).copy(channelNames = listOf("CAM-01", "Front door", "D03"))
+        val entries = buildPagerEntries(listOf(nvr))
+        assertEquals(
+            listOf("Dev nvr CAM-01", "Dev nvr Front door", "Dev nvr D03"),
+            entries.map { it.label },
+        )
+    }
+
+    @Test
+    fun `blank device name falls back to CHn for that page only`() {
+        val nvr = camera("nvr", channelCount = 2).copy(channelNames = listOf("CAM-01", ""))
+        val entries = buildPagerEntries(listOf(nvr))
+        assertEquals(listOf("Dev nvr CAM-01", "Dev nvr CH2"), entries.map { it.label })
+    }
+
+    @Test
+    fun `name index follows the descriptor channel offset`() {
+        // camera.channel = 4 -> pages stream RTSP channels 5..6 and must read
+        // the same offset into the device-wide name array.
+        val nvr = camera("nvr", channel = 4, channelCount = 2)
+            .copy(channelNames = listOf("A", "B", "C", "D", "Front door", "Backyard"))
+        val entries = buildPagerEntries(listOf(nvr))
+        assertEquals(listOf("Dev nvr Front door", "Dev nvr Backyard"), entries.map { it.label })
+    }
+
+    @Test
+    fun `single-channel camera ignores channel names`() {
+        val cam = camera("cam").copy(channelNames = listOf("CAM-01"))
+        val entries = buildPagerEntries(listOf(cam))
+        assertEquals("Dev cam", entries[0].label)
+    }
 }
