@@ -19,6 +19,14 @@ data class CameraDescriptor(
      * Always >= 1.
      */
     val channelCount: Int = 1,
+    /**
+     * Device-side display names for the channels ("CAM-01", "D05", ...),
+     * from the CONFIG_GET_EX (1048) "ChannelTitle" catalog. Index i names the
+     * global channel number i+1 (relative to the NVR, not to [channel]).
+     * Null when the firmware does not expose the catalog -- labels then fall
+     * back to the synthetic "CHn" form.
+     */
+    val channelNames: List<String>? = null,
     val streamType: StreamType = StreamType.MAIN,
     val rtspFallbackEnabled: Boolean = false,
     val rtspPort: Int = 554,

@@ -994,12 +994,21 @@ class LiveControlViewModel(application: Application) : AndroidViewModel(applicat
 data class PagerEntry(val camera: CameraDescriptor, val channelIndex: Int) {
     val isMultiChannel: Boolean get() = camera.channelCount > 1
 
-    /** Page title: the device name, suffixed CHn when it has several channels. */
+    /**
+     * Page title: the device name with the device-side channel name when it
+     * has several channels ("Living room"), falling back to the synthetic
+     * "CHn" form when the firmware did not expose the ChannelTitle catalog
+     * or the entry is out of its range.
+     */
     val label: String
-        get() = if (isMultiChannel) {
-            "${camera.displayName} CH${camera.channel + channelIndex + 1}"
-        } else {
-            camera.displayName
+        get() {
+            if (!isMultiChannel) return camera.displayName
+            val channelNo = camera.channel + channelIndex + 1
+            val channelLabel = camera.channelNames
+                ?.getOrNull(camera.channel + channelIndex)
+                ?.takeIf { it.isNotBlank() }
+                ?: "CH$channelNo"
+            return "${camera.displayName} $channelLabel"
         }
 
     /** 1-based RTSP channel this page streams (DVRIP convention). */
