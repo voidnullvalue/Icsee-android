@@ -26,6 +26,10 @@ CONFIG_CANDIDATES = [
     "ChannelTitle", "Camera.Param", "Camera.ParamEx", "Camera.VideoEncoder",
     "Camera.Encode", "Camera.Base", "General.General", "SystemFunction",
     "ChannelTitle.Info", "VideoInOpts",
+    # channel-name candidates for XVR/hybrid firmware (Ret 607 on the known
+    # ones there -- sweep alternative catalog names):
+    "ChannelTitleInfo", "VideoInTitle", "CameraTitle", "ChannelName",
+    "MonitorTitle", "AVInfo", "VideoInChannel", "ChannelConfig",
 ]
 INFO_CANDIDATES = ["SystemInfo", "ChannelTitle", "StorageInfo"]
 ABILITY_CANDIDATES = ["AbilityGet"]
