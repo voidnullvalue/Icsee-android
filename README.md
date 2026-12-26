@@ -88,6 +88,7 @@ Full evidence and the honest caveats live in [`PROTOCOL_STATUS.md`](PROTOCOL_STA
 - 🌐 **VPN discovery** — unicast subnet sweep that validates DVRIP, for cameras reached over WireGuard/routed tunnels
 - 🔐 **Confirmed plaintext DVRIP-Web login** — Sofia hash, verified end-to-end
 - ♻️ **Session state machine** — keepalive + bounded-backoff reconnect
+- 📼 **Multi-channel NVR/PVR** — one entry per device, channels expanded into the live swipe pager; device-side channel names ("CAM-01", "D05", ...) fetched via the CONFIG_GET_EX (1048) "ChannelTitle" catalog and used as page titles. Press **Detect** in the camera settings to (re-)fetch the channel count and names, then Save
 - 🎮 **PTZ** — 8-direction press-and-hold pad, stop-on-release, adjustable speed, **presets** (tap-recall / hold-save)
 - 🎥 **Live video** — RTSP (H.265 + PCMA) via `androidx.media3` / `PlayerView`; **full-screen drag-to-steer** PTZ
 - 🎙️ **Push-to-talk** — dedicated talk connection, OPTalk Claim + Start handshake, G.711 A-law upstream

@@ -18,6 +18,23 @@ This document tracks which protocol features have been live-confirmed against re
 - **ModifyPassword** (1040): Shape confirmed in DevPsdManageActivity, response never received live
 - **ChangeRandomUser** (1660/1661): No SessionID, shape from SetDevPsdActivity; never sent to real camera
 
+### LIVE-CONFIRMED on 2026-12-26 (NBD88X16S-KL-V3 hybrid NVR, V4.03.R11.C6380251)
+- **CONFIG_GET_EX (1048 / response 1049)**: same envelope as CONFIG_GET
+  (`{"Name":"ChannelTitle","SessionID":"0x..."}`), but this is the ONLY message
+  id the "ChannelTitle" catalog answers on this firmware — the classic 1042
+  returns Ret 607 for it (probed across 26 catalog names, see
+  `tools/live/probe_channels.py`). Response:
+  `{"ChannelTitle":["CAM-01",...,"D10"],"Name":"ChannelTitle","Ret":100}` —
+  one display string per channel, index i = channel number i+1.
+  Evidence: local TCP proxy capture of the Partizan Windows client
+  (`tools/live/proxy_capture.py`), which queries 1048 for the pager labels.
+- **Login (1001) `ChannelNum`**: the login response itself carries the true
+  channel count (`"ChannelNum":10`) — no SystemInfo round-trip needed.
+- **CONFIG_GET (1042) `Network.ChnStatus`**: per-channel array with
+  `ChnName`, `Status` (`Connected`/`Offline`/`NoConfig`), `CurRes`, `MaxRes`.
+- **Not on this firmware**: the `/API/*` HTTP REST surface (strings present in
+  the vendor client) returns 404 — DVRIP on 34567 remains the only channel.
+
 ### LIVE-CONFIRMED on 2026-07-07
 - **GetRandomUser** (1660/1661, same message IDs as ChangeRandomUser — dispatched by JSON
   `Name` not a distinct msgid): returns `{"GetRandomUser":{"Info":"<base64>"}}` (or `InfoUser`
